@@ -127,13 +127,20 @@ fn newest_first(p: &mut Vec<Purchase>) {
     p.truncate(LAST);
 }
 
+/// A card's debits this many days apart or closer are one debit: its debit
+/// day was moved (the old debit's charges cancelled by a credit, and charged
+/// again on the new day). Monthly debits are 28 days apart or more.
+const MOVED_DEBIT_DAYS: i64 = 20;
+
 /// The sums as of local date `today`: a card's period is its next debit on or
-/// after today.
+/// after today (with the debit after it, if its debit day was moved).
 pub fn summarize(st: &Statement, today: Date) -> Spend {
     let mut s = Spend::default();
     for card in 0..st.cards {
-        let next = st.cycles.iter().filter(|c| c.card == card && c.debit >= today).min_by_key(|c| c.debit);
-        for ch in next.map(|c| c.charges.as_slice()).unwrap_or_default() {
+        let ahead = || st.cycles.iter().filter(|c| c.card == card && c.debit >= today);
+        let Some(next) = ahead().map(|c| c.debit.days_since_epoch()).min() else { continue };
+        let period = ahead().filter(|c| c.debit.days_since_epoch() - next <= MOVED_DEBIT_DAYS);
+        for ch in period.flat_map(|c| &c.charges) {
             s.period += ch.amount;
             if ch.payment.is_some() {
                 s.installments += ch.amount;
@@ -272,6 +279,33 @@ mod tests {
         let s = summarize(&statement(), d(2026, 12, 3));
         // card 0: January (empty); card 1: still 10 Dec
         assert_eq!(s.period, 28_320 + 1_030 + 2_880 + 25_000 + 22_454);
+    }
+
+    #[test]
+    fn a_moved_debit_day_counts_both_debits_of_the_card() {
+        // Cal moved the debit from the 10th to the 15th: the 10 Jan cycle keeps
+        // its charges and a credit cancelling them, which come again as one
+        // charge on 15 Jan ("charges moved: the debit date changed")
+        let moved = buy(d(2026, 12, 15), 0, 300_000, "Moved");
+        let st = Statement {
+            cards: 1,
+            cycles: vec![
+                Cycle { card: 0, debit: d(2026, 12, 10), charges: vec![plain(buy(d(2026, 12, 1), 0, 99_999, "Paid"))] },
+                Cycle {
+                    card: 0,
+                    debit: d(2027, 1, 10),
+                    charges: vec![
+                        plain(buy(d(2026, 12, 12), 0, 170_000, "Shop")),
+                        installment(buy(d(2026, 10, 1), 0, 520_000, "Car"), 130_000, 2, 4),
+                        plain(Purchase { amount: -300_000, ..moved.clone() }),
+                    ],
+                },
+                Cycle { card: 0, debit: d(2027, 1, 15), charges: vec![plain(moved)] },
+            ],
+            pending: vec![],
+        };
+        let s = summarize(&st, d(2026, 12, 16));
+        assert_eq!((s.period, s.installments), (300_000, 130_000));
     }
 
     #[test]
