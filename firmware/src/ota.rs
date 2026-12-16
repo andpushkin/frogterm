@@ -6,7 +6,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
-use esp_idf_svc::sys::{self, esp};
+use esp_idf_svc::ota::{EspOta, EspOtaUpdate, Slot, SlotState};
 use frogterm_core::firmware::{self, HashCheck, TagScanner, UPDATE_SITE};
 
 use crate::net::{HttpStatus, Net};
@@ -24,75 +24,78 @@ pub fn version() -> &'static str {
     tag.trim_start_matches("<frogterm-version:").trim_end_matches('>')
 }
 
+/// The running firmware's slot, or None (logged) if ESP-IDF cannot tell.
+fn running_slot() -> Option<Slot> {
+    EspOta::new().and_then(|ota| ota.get_running_slot()).inspect_err(|e| log::warn!("firmware slot: {e}")).ok()
+}
+
 /// This firmware was flashed by cable: it runs from the factory slot (a
 /// cable flash erases otadata), not from an update's slot (ota_0/ota_1).
 pub fn flashed_by_cable() -> bool {
-    // SAFETY: plain ESP-IDF call; the partition table entry is static
-    unsafe {
-        let running = sys::esp_ota_get_running_partition();
-        !running.is_null() && (*running).subtype == sys::esp_partition_subtype_t_ESP_PARTITION_SUBTYPE_APP_FACTORY
-    }
+    running_slot().is_some_and(|s| s.state == SlotState::Factory)
 }
 
 /// This firmware works (it reached a planned deep sleep): keep it. A new
 /// firmware that never gets here is rolled back at the next restart.
 pub fn confirm() {
-    // SAFETY: plain ESP-IDF calls; only a new firmware on trial needs it
-    // (asking for the USB-flashed factory one logs an error)
-    unsafe {
-        let running = sys::esp_ota_get_running_partition();
-        let mut state: sys::esp_ota_img_states_t = 0;
-        if !running.is_null()
-            && sys::esp_ota_get_state_partition(running, &mut state) == sys::ESP_OK
-            && state == sys::esp_ota_img_states_t_ESP_OTA_IMG_PENDING_VERIFY
-        {
-            sys::esp_ota_mark_app_valid_cancel_rollback();
-            log::info!("the new firmware works: kept");
+    // only a new firmware on trial needs it (asking for the USB-flashed
+    // factory one logs an error)
+    if running_slot().is_some_and(|s| s.state == SlotState::Unverified) {
+        match EspOta::new().and_then(|mut ota| ota.mark_running_slot_valid()) {
+            Ok(()) => log::info!("the new firmware works: kept"),
+            Err(e) => log::warn!("could not keep the new firmware: {e}"),
         }
     }
 }
 
 /// Logs an update that was thrown out (its firmware did not confirm itself).
 pub fn log_rollback() {
-    // SAFETY: returns a pointer into the partition table, or null
-    if let Some(p) = unsafe { sys::esp_ota_get_last_invalid_partition().as_ref() } {
-        // SAFETY: the label is a NUL-terminated C string inside the struct
-        let label = unsafe { std::ffi::CStr::from_ptr(p.label.as_ptr()) }.to_string_lossy();
-        log::warn!("a firmware update in {label} did not work and was rolled back");
+    if let Ok(Some(slot)) = EspOta::new().and_then(|ota| ota.get_last_invalid_slot()) {
+        log::warn!("a firmware update in {} did not work and was rolled back", slot.label);
     }
 }
 
 /// A firmware being written into the other app slot, piece by piece. It is
 /// checked as it comes (refused before anything is erased if its start is
 /// wrong) and becomes the one to boot only with `finish`; dropped before,
-/// nothing changes.
-pub struct Install {
+/// nothing changes (the update is aborted).
+pub struct Install<'a> {
     /// The size, if known (an upload); a download erases the whole slot.
     size: Option<usize>,
     /// The start, until `check_header` has enough of it.
     head: Vec<u8>,
-    ota: Option<(sys::esp_ota_handle_t, *const sys::esp_partition_t)>,
+    /// ESP-IDF's OTA access, until the update begins with it.
+    ota: Option<&'a mut EspOta>,
+    update: Option<EspOtaUpdate<'a>>,
     written: usize,
     scanner: TagScanner,
     /// The checksum at the end (a SHA-256 of all before it), checked as it comes.
     hash: HashCheck,
 }
 
-impl Install {
-    pub fn new(size: Option<usize>) -> Result<Install> {
+impl<'a> Install<'a> {
+    pub fn new(ota: &'a mut EspOta, size: Option<usize>) -> Result<Install<'a>> {
         match size {
             Some(0) => bail!("no file came"),
             Some(n) if n > firmware::MAX_IMAGE => {
                 bail!("this file is larger than the {} MB a firmware may have", firmware::MAX_IMAGE / (1024 * 1024))
             }
-            _ => Ok(Install { size, head: Vec::new(), ota: None, written: 0, scanner: TagScanner::new(), hash: HashCheck::new() }),
+            _ => Ok(Install {
+                size,
+                head: Vec::new(),
+                ota: Some(ota),
+                update: None,
+                written: 0,
+                scanner: TagScanner::new(),
+                hash: HashCheck::new(),
+            }),
         }
     }
 
     pub fn feed(&mut self, piece: &[u8]) -> Result<()> {
         self.scanner.feed(piece);
         self.hash.feed(piece);
-        if self.ota.is_some() {
+        if self.update.is_some() {
             return self.write(piece);
         }
         self.head.extend_from_slice(piece);
@@ -100,58 +103,48 @@ impl Install {
             return Ok(());
         }
         firmware::check_header(&self.head)?;
-        // SAFETY: plain ESP-IDF calls; the partition pointer stays valid
-        let part = unsafe { sys::esp_ota_get_next_update_partition(std::ptr::null()) };
-        if part.is_null() {
+        let Some(ota) = self.ota.take() else { bail!("the update was already started") };
+        if ota.get_update_slot().is_err() {
             bail!("this device needs one USB flash (make flash) before it can install firmware itself");
         }
-        let mut handle: sys::esp_ota_handle_t = 0;
-        let size = self.size.unwrap_or(sys::OTA_SIZE_UNKNOWN as usize);
-        esp!(unsafe { sys::esp_ota_begin(part, size, &mut handle) }).map_err(|e| anyhow!("could not start the update ({e})"))?;
-        self.ota = Some((handle, part));
+        let update = match self.size {
+            Some(n) => ota.initiate_update_with_known_size(n),
+            None => ota.initiate_update(),
+        };
+        self.update = Some(update.map_err(|e| anyhow!("could not start the update ({e})"))?);
         let head = std::mem::take(&mut self.head);
         self.write(&head)
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        let Some((handle, _)) = self.ota else { return Ok(()) };
+        let Some(update) = &mut self.update else { return Ok(()) };
         self.written += bytes.len();
         if self.written > self.size.unwrap_or(firmware::MAX_IMAGE) {
             bail!("the firmware is larger than it should be");
         }
-        esp!(unsafe { sys::esp_ota_write(handle, bytes.as_ptr().cast(), bytes.len()) })
-            .map_err(|e| anyhow!("writing the firmware failed ({e})"))
+        update.write(bytes).map_err(|e| anyhow!("writing the firmware failed ({e})"))
     }
 
     /// The whole firmware came: checked (its checksum, frogterm's tag; then
     /// ESP-IDF's own check) and made the one to boot. Returns its version.
     pub fn finish(mut self) -> Result<String> {
-        let complete = self.ota.is_some() && self.size.is_none_or(|n| n == self.written);
+        let complete = self.update.is_some() && self.size.is_none_or(|n| n == self.written);
         if !complete {
             bail!("the firmware was cut off");
         }
         std::mem::take(&mut self.hash).finish()?;
         let Some(version) = self.scanner.version().map(str::to_string) else { bail!("this is not frogterm firmware") };
-        let Some((handle, part)) = self.ota.take() else { bail!("the firmware was cut off") };
-        // esp_ota_end frees the handle in any case
-        esp!(unsafe { sys::esp_ota_end(handle) }).map_err(|e| anyhow!("the firmware did not pass the device's check ({e})"))?;
-        esp!(unsafe { sys::esp_ota_set_boot_partition(part) }).map_err(|e| anyhow!("could not switch to the new firmware ({e})"))?;
+        let Some(update) = self.update.take() else { bail!("the firmware was cut off") };
+        let finished = update.finish().map_err(|e| anyhow!("the firmware did not pass the device's check ({e})"))?;
+        finished.activate().map_err(|e| anyhow!("could not switch to the new firmware ({e})"))?;
         Ok(version)
-    }
-}
-
-impl Drop for Install {
-    fn drop(&mut self) {
-        if let Some((handle, _)) = self.ota.take() {
-            // SAFETY: an update begun and not ended: drop it
-            unsafe { sys::esp_ota_abort(handle) };
-        }
     }
 }
 
 /// An upload of `len` bytes read with `read` (the settings page).
 pub fn install(len: usize, read: &mut dyn FnMut(&mut [u8]) -> Result<usize>, progress: &mut dyn FnMut()) -> Result<String> {
-    let mut install = Install::new(Some(len))?;
+    let mut ota = EspOta::new()?;
+    let mut install = Install::new(&mut ota, Some(len))?;
     let mut buf = vec![0u8; 4096];
     let mut done = 0;
     while done < len {
@@ -216,7 +209,8 @@ fn update_from_site(net: &mut Net, nvs: &EspNvs<NvsDefault>) -> Result<Option<St
         return Ok(None);
     }
     log::info!("release {latest} is out (this is {running}): installing");
-    let mut install = Install::new(None)?;
+    let mut ota = EspOta::new()?;
+    let mut install = Install::new(&mut ota, None)?;
     let r = net.get(&format!("{UPDATE_SITE}firmware.bin"), &mut |c| install.feed(c))?;
     if r.status != 200 {
         bail!(HttpStatus(r.status));

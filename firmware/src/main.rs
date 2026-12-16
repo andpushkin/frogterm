@@ -18,7 +18,9 @@ use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 
 fn main() {
     esp_idf_svc::sys::link_patches();
-    esp_idf_svc::log::EspLogger::initialize_default();
+    let logger = esp_idf_svc::log::init_from_esp_idf();
+    // EspOta logs "Dropped" each time it is let go
+    let _ = logger.filter().set_target_level("esp_idf_svc::ota", log::LevelFilter::Warn);
     crash::install();
     stacks_in_psram();
     app::run()
