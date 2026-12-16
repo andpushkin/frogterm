@@ -20,6 +20,7 @@ pub mod moon;
 pub mod pcf8563;
 pub mod photo_list;
 pub mod portal;
+pub mod room_watch;
 pub mod schedule;
 pub mod screen;
 pub mod settings_screen;

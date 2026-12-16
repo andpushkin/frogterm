@@ -140,15 +140,12 @@ pub enum Detail {
     /// Wind speed, e.g. "11 km/h" (wind icon).
     Wind(String),
     /// The room's relative humidity in %, shown e.g. "74%" (house icon);
-    /// bold and coloured when damp or dry (`ROOM_HUMIDITY_NORMAL_PCT`).
+    /// bold and coloured when damp or dry (`room_watch::NORMAL_RH_PCT`).
     Room(u8),
 }
 
 /// From this wind speed on (Beaufort 5, "fresh breeze") the wind is shown.
 pub const WIND_STRONG_KMH: f32 = 30.0;
-/// Normal room humidity (owner): above it the value is bold red (damp; the
-/// panel has no purple), below it bold yellow (dry).
-pub const ROOM_HUMIDITY_NORMAL_PCT: std::ops::RangeInclusive<u8> = 60..=80;
 /// Normal humidity (owner): values outside it are shown.
 pub const HUMIDITY_NORMAL_PCT: std::ops::RangeInclusive<u8> = 50..=75;
 
@@ -493,9 +490,10 @@ fn detail_parts(d: &Detail) -> (i32, String, &'static FontRenderer, Ink) {
         Detail::Humidity(s) => (DROP_W, s.clone(), &SMALL_FONT, Ink::Black),
         Detail::Wind(s) => (WIND_W, s.clone(), &SMALL_FONT, Ink::Black),
         Detail::Room(h) => {
-            let (font, ink) = match h {
-                h if h > ROOM_HUMIDITY_NORMAL_PCT.end() => (&TITLE_FONT, Ink::Red),
-                h if h < ROOM_HUMIDITY_NORMAL_PCT.start() => (&TITLE_FONT, Ink::Yellow),
+            // damp bold red (the panel has no purple), dry bold yellow
+            let (font, ink) = match crate::room_watch::band(*h) {
+                1 => (&TITLE_FONT, Ink::Red),
+                -1 => (&TITLE_FONT, Ink::Yellow),
                 _ => (&SMALL_FONT, Ink::Black),
             };
             (HOUSE_W, format!("{h}%"), font, ink)
