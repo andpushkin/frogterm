@@ -1,0 +1,3 @@
+# as the Dockerfile's RUST_VERSION, which also installs the target
+[toolchain]
+channel = "1.100.0"

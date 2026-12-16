@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
 members = ["core", "pc"]
-# firmware/ builds for the ESP32-S3 with the Xtensa toolchain, on its own.
-exclude = ["firmware"]
+# firmware/ builds for the ESP32-S3 with the Xtensa toolchain, on its own;
+# ulp/ for its low-power core (built by firmware/build.rs).
+exclude = ["firmware", "ulp"]

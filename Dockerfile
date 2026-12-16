@@ -62,3 +62,8 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /work
+
+# The firmware's low-power core program (ulp/, built by firmware/build.rs):
+# the RISC-V target for the pinned Rust. A layer of its own, as above.
+RUN rustup target add --toolchain ${RUST_VERSION} riscv32imc-unknown-none-elf \
+ && chmod -R a+rX /opt/rust

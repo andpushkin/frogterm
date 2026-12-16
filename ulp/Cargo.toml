@@ -1,0 +1,19 @@
+# The room watch on the ESP32-S3's low-power core (ULP-RISC-V): built by
+# firmware/build.rs, which embeds the program in the firmware. Not in the
+# workspace: another target (riscv32imc-unknown-none-elf, see the Dockerfile).
+[package]
+name = "frogterm-ulp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+esp-lp-hal = { version = "0.3", features = ["esp32s3"] }
+embedded-hal = "1"
+panic-halt = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
