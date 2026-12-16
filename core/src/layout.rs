@@ -472,11 +472,13 @@ pub fn draw_events_box(fb: &mut FrameBuffer, info: &EventsInfo, backdrop: Backdr
     }
 }
 
-// weather tab: a white box on the weather box's top edge: at its left end
-// with the room in it, else at its right end
+// weather tab: a white box on the weather box's top edge: as wide as the
+// box with the room in it, else sized to its values at the box's right end
 const TAB_H: u32 = 20;
-/// The tab's height with the room's big digits in it.
+/// The tab's height with the room's big digits in it (one row).
 const ROOM_TAB_H: u32 = 27;
+/// The second row (the outdoor values under the room's digits): its height.
+const TAB_ROW2_H: u32 = 17;
 /// The digits' baseline above the bottom of a tab with the room.
 const ROOM_BASE: i32 = 5;
 /// Rows the tab shares with the weather box's top border.
@@ -521,19 +523,32 @@ fn has_room(details: &[Detail]) -> bool {
     details.iter().any(|d| matches!(d, Detail::Room(..)))
 }
 
-/// Where the weather tab goes for these `details` (sized to fit them), or
-/// `None` if there is nothing to show: with the room, from the weather
-/// box's left edge (moved left when wider than the box); without, at its
-/// right end.
+/// The tab's rows: one, or with the room, when the outdoor values do not
+/// fit beside its digits in the box's width, the room on the first and
+/// the outdoor values on the second.
+fn tab_rows(details: &[Detail]) -> Vec<&[Detail]> {
+    if has_room(details) && tab_width(details) > WEATHER_W as i32 && details.len() > 1 {
+        vec![&details[..1], &details[1..]]
+    } else {
+        vec![details]
+    }
+}
+
+/// Where the weather tab goes for these `details`, or `None` if there is
+/// nothing to show: with the room, as wide as the weather box (a second row
+/// when needed, see `tab_rows`); without, sized to fit them at its right end.
 pub fn weather_tab_rect(details: &[Detail]) -> Option<Rectangle> {
     if details.is_empty() {
         return None;
     }
-    let w = tab_width(details);
-    let h = if has_room(details) { ROOM_TAB_H } else { TAB_H };
     let b = weather_rect();
-    let right = b.top_left.x + b.size.width as i32;
-    let x = if has_room(details) { b.top_left.x.min(right - w) } else { right - w };
+    let (x, w, h) = if has_room(details) {
+        let h = ROOM_TAB_H + TAB_ROW2_H * (tab_rows(details).len() as u32 - 1);
+        (b.top_left.x, WEATHER_W as i32, h)
+    } else {
+        let w = tab_width(details);
+        (b.top_left.x + b.size.width as i32 - w, w, TAB_H)
+    };
     Some(Rectangle::new(Point::new(x, b.top_left.y - h as i32 + TAB_OVERLAP), Size::new(w as u32, h)))
 }
 
@@ -544,27 +559,30 @@ pub fn draw_weather_tab(fb: &mut FrameBuffer, slot: Option<&HourSlot>, room: Opt
     let Some(r) = weather_tab_rect(&details) else { return };
     let mut t = frame(fb, &r, Backdrop::Solid);
     let pen = Pen { halo: false };
-    let mut x = r.top_left.x + TAB_PAD;
-    // all texts on one baseline; without the room as the small text set from 3 px below the top
-    let base =
+    // all texts of a row on one baseline; without the room as the small text set from 3 px below the top
+    let mut base =
         if has_room(&details) { r.top_left.y + ROOM_TAB_H as i32 - ROOM_BASE } else { r.top_left.y + 3 + SMALL_FONT.get_ascent() as i32 };
-    // the icons as high as the small text
-    let icon_top = base - SMALL_FONT.get_ascent() as i32;
-    for d in &details {
-        let (icon_w, texts) = detail_parts(d);
-        match d {
-            Detail::Humidity(_) => droplet_icon(&mut t, Point::new(x, icon_top)),
-            Detail::Wind(_) => wind_icon(&mut t, Point::new(x, icon_top)),
-            Detail::Room(..) => {}
+    for row in tab_rows(&details) {
+        let mut x = r.top_left.x + TAB_PAD;
+        // the icons as high as the small text
+        let icon_top = base - SMALL_FONT.get_ascent() as i32;
+        for d in row {
+            let (icon_w, texts) = detail_parts(d);
+            match d {
+                Detail::Humidity(_) => droplet_icon(&mut t, Point::new(x, icon_top)),
+                Detail::Wind(_) => wind_icon(&mut t, Point::new(x, icon_top)),
+                Detail::Room(..) => {}
+            }
+            if icon_w > 0 {
+                x += icon_w + ICON_GAP;
+            }
+            for (s, font, ink) in texts {
+                pen.text_on(&mut t, font, &s, Point::new(x, base), HorizontalAlignment::Left, ink);
+                x += text_width(font, &s) + ROOM_GAP;
+            }
+            x += DETAIL_GAP - ROOM_GAP;
         }
-        if icon_w > 0 {
-            x += icon_w + ICON_GAP;
-        }
-        for (s, font, ink) in texts {
-            pen.text_on(&mut t, font, &s, Point::new(x, base), HorizontalAlignment::Left, ink);
-            x += text_width(font, &s) + ROOM_GAP;
-        }
-        x += DETAIL_GAP - ROOM_GAP;
+        base += TAB_ROW2_H as i32;
     }
 }
 
@@ -1196,11 +1214,12 @@ mod tests {
     }
 
     #[test]
-    fn tab_with_the_room_sits_on_the_weather_box_left_end() {
+    fn tab_with_the_room_is_as_wide_as_the_weather_box() {
         let (fb, r) = room(22.4, 73.6, None);
         untouched_outside(&fb, &r);
         let b = weather_rect();
-        assert_eq!(r.top_left.x, b.top_left.x, "left edges line up");
+        assert_eq!((r.top_left.x, r.size.width), (b.top_left.x, b.size.width), "the box's left edge and width");
+        assert_eq!(r.size.height, ROOM_TAB_H, "one row");
         assert_eq!(r.top_left.y + r.size.height as i32, b.top_left.y + TAB_OVERLAP, "on the box's top border");
         assert_eq!(count_in(&fb, &r, Ink::Green), 0, "white box, no photo inside");
         assert!(count_in(&fb, &r, Ink::Black) > 100, "outline and digits");
@@ -1214,13 +1233,22 @@ mod tests {
     }
 
     #[test]
-    fn one_tab_holds_the_room_and_the_outdoor_values() {
+    fn one_tab_holds_the_room_and_the_outdoor_values_on_a_second_row_when_needed() {
+        let b = weather_rect();
+        // the outdoor humidity fits beside the room: one row
+        let beside = ahead(Some(90), None);
+        let (_, r) = room(22.0, 74.0, Some(&beside));
+        assert_eq!(tab_rows(&details(Some(&beside), Some((22.0, 74.0)))).len(), 1);
+        assert_eq!(r.size.height, ROOM_TAB_H);
         for (c, rh) in [(22.0, 74.0), (-10.0, 100.0), (35.0, 100.0)] {
             let slot = ahead(Some(100), Some(99.0));
+            let d = details(Some(&slot), Some((c, rh)));
+            assert_eq!(tab_rows(&d).len(), 2, "wind does not fit beside the room: {d:?}");
+            assert!(tab_rows(&d).iter().all(|row| tab_width(row) <= WEATHER_W as i32), "each row fits: {d:?}");
             let (fb, r) = room(c, rh, Some(&slot));
-            let b = weather_rect();
-            assert_eq!(r.bottom_right().unwrap().x, b.bottom_right().unwrap().x, "wider than the box: ends at its right edge");
-            assert!(r.top_left.x >= 0, "on the screen");
+            assert_eq!((r.top_left.x, r.size.width), (b.top_left.x, b.size.width), "as wide as the box");
+            assert_eq!(r.size.height, ROOM_TAB_H + TAB_ROW2_H, "a second row");
+            assert_eq!(r.top_left.y + r.size.height as i32, b.top_left.y + TAB_OVERLAP, "on the box's top border");
             untouched_outside(&fb, &r);
             assert_eq!(count_in(&fb, &r, Ink::Green), 0, "one white box");
             assert!(count_in(&fb, &r, Ink::Blue) > 20, "the outdoor droplet");
@@ -1360,10 +1388,10 @@ mod tests {
         assert_eq!(left_margin, right_margin, "not symmetric");
         let bottom = HEIGHT as i32 - 1 - e.bottom_right().unwrap().y;
         assert!((0..=16).contains(&bottom), "not at the bottom: {bottom}");
-        // with the weather tab at its widest (the room, up to 99 km/h; the rows it shares with the box count once)
+        // with the weather tab at its largest (the room, up to 99 km/h; the rows it shares with the box count once)
         let widest = details(Some(&ahead(Some(100), Some(99.0))), Some((-10.0, 100.0)));
         let tab = weather_tab_rect(&widest).unwrap();
-        assert!(tab.top_left.x > one.top_left.x, "the tab stays clear of the spend boxes' left one");
+        assert!(tab.top_left.x >= w.top_left.x, "the tab stays over the weather box");
         let covered = [e, c, d, w].iter().map(|r| r.size.width * r.size.height).sum::<u32>()
             + tab.size.width * (tab.size.height - TAB_OVERLAP as u32);
         // 20 % for the boxes and the outdoor tab; the room's big digits in it add up to 1 % more
