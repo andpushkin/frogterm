@@ -73,7 +73,7 @@ const CHARGE_RISE: u8 = 4;
 /// An estimate needs samples over at least a day.
 const MIN_SPAN_SECS: i64 = 86_400;
 /// The most days shown.
-pub const MAX_DAYS: u16 = 99;
+pub const MAX_DAYS: u16 = 999;
 
 /// The battery level (`percent` of the voltage) now and then over the last
 /// week since the last charge: how fast it runs down with the device used as
@@ -244,8 +244,14 @@ mod tests {
         assert_eq!(h.days_left(now, pct), Some(MAX_DAYS));
         let (h, now, pct) = discharge(90.0, 0.0, 1);
         assert_eq!(h.days_left(now, pct), Some(MAX_DAYS), "no drop yet");
+        assert_eq!(MAX_DAYS, 999);
+        // half a point a day: some 180 days, shown as they are (was: 99 at most)
         let (h, now, pct) = discharge(100.0, 0.5, 7);
-        assert_eq!(h.days_left(now, pct), Some(MAX_DAYS), "190 days shown as the most");
+        let days = h.days_left(now, pct).unwrap();
+        assert!((170..=200).contains(&days), "{days}");
+        // a fortieth of a point a day: thousands of days, shown as the most
+        let (h, now, pct) = discharge(95.0, 0.025, 7);
+        assert_eq!(h.days_left(now, pct), Some(MAX_DAYS), "{pct}");
         // 83 points at a point a day (whole-percent readings: roughly)
         let (h, now, pct) = discharge(90.0, 1.0, 2);
         let days = h.days_left(now, pct).unwrap();

@@ -606,7 +606,7 @@ pub fn draw_battery(fb: &mut FrameBuffer, pct: u8, days: Option<u16>) {
 }
 
 /// The battery icon's body (a little taller than the 14 px text, wide
-/// enough for "99d" over the fill), and its tip.
+/// enough for "999d" over the fill), and its tip.
 const BATTERY_BODY: (i32, i32) = (44, 16);
 const BATTERY_TIP: (i32, i32) = (3, 8);
 /// The whole icon's width (body and tip).
@@ -1443,7 +1443,10 @@ mod tests {
         assert!(inner(&draw(60)) > 4, "-- while the days are not known yet");
         assert!(inner(&with_days(60, 27)) > inner(&draw(60)) + 20, "digits in black");
         assert_ne!(with_days(60, 27).as_bytes(), with_days(60, 28).as_bytes());
-        assert_eq!(drawn(&with_days(100, 99)), 49 * 18, "99d fits");
+        assert_eq!(drawn(&with_days(100, 999)), 49 * 18, "999d fits");
+        // the most days' label inside the outline, a pixel clear of it each side
+        let widest = text_width(&BATTERY_FONT, &format!("{}d", crate::battery::MAX_DAYS));
+        assert!(widest <= BATTERY_BODY.0 - 4, "{widest} px");
         assert!(count(&draw(10), Ink::Red) > 3, "low battery is red");
         assert_eq!(count(&draw(90), Ink::Red), 0);
         // the tip, right of the body: green only when full
