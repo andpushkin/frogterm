@@ -77,8 +77,8 @@ static TITLE_FONT: FontRenderer = FontRenderer::new::<fonts::u8g2_font_helvB14_t
 static ROW_FONT: FontRenderer = FontRenderer::new::<fonts::u8g2_font_helvR14_tf>();
 static SMALL_FONT: FontRenderer = FontRenderer::new::<fonts::u8g2_font_helvR14_tf>();
 static TEMP_FONT: FontRenderer = FontRenderer::new::<fonts::u8g2_font_helvR14_tf>();
-/// The room's temperature and humidity above the weather box: bigger than
-/// the rest; the humidity bold for a damp or dry room.
+/// The room's temperature and humidity in the weather tab: bigger than the
+/// rest; the humidity bold for a damp or dry room.
 static ROOM_FONT: FontRenderer = FontRenderer::new::<fonts::u8g2_font_helvR18_tf>();
 static ROOM_BOLD_FONT: FontRenderer = FontRenderer::new::<fonts::u8g2_font_helvB18_tf>();
 /// The days left inside the battery icon.
@@ -132,9 +132,14 @@ pub fn hour_label(hour: u8) -> String {
     format!("{hour:02}:00")
 }
 
-/// What the weather tab shows: the hour 4 h ahead's unusual values.
+/// What the weather tab shows: the room's temperature and humidity, then
+/// the hour 4 h ahead's unusual values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Detail {
+    /// The room's temperature in whole °C and relative humidity in %, big,
+    /// e.g. "22° 74%" (no icon); the humidity bold and coloured when damp or
+    /// dry (`room_watch::NORMAL_RH_PCT`).
+    Room(i32, u8),
     /// Relative humidity, e.g. "61%" (droplet icon).
     Humidity(String),
     /// Wind speed, e.g. "11 km/h" (wind icon).
@@ -146,19 +151,22 @@ pub const WIND_STRONG_KMH: f32 = 30.0;
 /// Normal humidity (owner): values outside it are shown.
 pub const HUMIDITY_NORMAL_PCT: std::ops::RangeInclusive<u8> = 50..=75;
 
-/// The tab's values: of the hour ahead (`slot`) only those out of the
-/// ordinary: low or high humidity, strong wind (no precipitation: the box's
-/// columns show it already). The tab stays as wide as the weather box at
-/// most: when both do not fit, the humidity is left out.
-pub fn details(slot: Option<&HourSlot>) -> Vec<Detail> {
+/// The tab's values: the room's temperature and humidity (`room`, from the
+/// device's sensor) whenever known, first; of the hour ahead (`slot`) only
+/// those out of the ordinary: low or high humidity, strong wind (no
+/// precipitation: the box's columns show it already). The outdoor values
+/// alone stay as wide as the weather box at most: when both do not fit,
+/// the humidity is left out.
+pub fn details(slot: Option<&HourSlot>, room: Option<(f32, f32)>) -> Vec<Detail> {
     let humidity =
         slot.and_then(|s| s.humidity_pct).filter(|h| !HUMIDITY_NORMAL_PCT.contains(h)).map(|h| Detail::Humidity(format!("{h}%")));
     let wind = slot.and_then(|s| s.wind_kmh).filter(|&w| w >= WIND_STRONG_KMH).map(|w| Detail::Wind(format!("{} km/h", w.round() as i32)));
-    let all: Vec<Detail> = humidity.into_iter().chain(wind).collect();
-    if tab_width(&all) > WEATHER_W as i32 {
-        return all.into_iter().filter(|d| !matches!(d, Detail::Humidity(_))).collect();
+    let mut outdoor: Vec<Detail> = humidity.into_iter().chain(wind).collect();
+    if tab_width(&outdoor) > WEATHER_W as i32 {
+        outdoor.retain(|d| !matches!(d, Detail::Humidity(_)));
     }
-    all
+    let room = room.map(|(c, rh)| Detail::Room(c.round() as i32, rh.round().clamp(0.0, 100.0) as u8));
+    room.into_iter().chain(outdoor).collect()
 }
 
 /// Event time column: "13:00-14:00", "22:00-..." (ends after today) or "all day".
@@ -464,8 +472,13 @@ pub fn draw_events_box(fb: &mut FrameBuffer, info: &EventsInfo, backdrop: Backdr
     }
 }
 
-// weather tab: a small white box on the weather box's top edge (right end)
+// weather tab: a white box on the weather box's top edge: at its left end
+// with the room in it, else at its right end
 const TAB_H: u32 = 20;
+/// The tab's height with the room's big digits in it.
+const ROOM_TAB_H: u32 = 27;
+/// The digits' baseline above the bottom of a tab with the room.
+const ROOM_BASE: i32 = 5;
 /// Rows the tab shares with the weather box's top border.
 const TAB_OVERLAP: i32 = 2;
 const TAB_PAD: i32 = 5;
@@ -473,50 +486,85 @@ const DROP_W: i32 = 9;
 const WIND_W: i32 = 14;
 const ICON_GAP: i32 = 2;
 const DETAIL_GAP: i32 = 8;
+/// Between the room's temperature and its humidity.
+const ROOM_GAP: i32 = 6;
 
-/// A detail's icon width, text, font and ink.
-fn detail_parts(d: &Detail) -> (i32, String, &'static FontRenderer, Ink) {
+/// A detail's icon width (0: none) and texts, each with its font and ink.
+fn detail_parts(d: &Detail) -> (i32, Vec<(String, &'static FontRenderer, Ink)>) {
     match d {
-        Detail::Humidity(s) => (DROP_W, s.clone(), &SMALL_FONT, Ink::Black),
-        Detail::Wind(s) => (WIND_W, s.clone(), &SMALL_FONT, Ink::Black),
+        Detail::Humidity(s) => (DROP_W, vec![(s.clone(), &SMALL_FONT, Ink::Black)]),
+        Detail::Wind(s) => (WIND_W, vec![(s.clone(), &SMALL_FONT, Ink::Black)]),
+        Detail::Room(c, rh) => {
+            // damp bold red (the panel has no purple), dry bold yellow
+            let (font, ink) = match crate::room_watch::band(*rh) {
+                1 => (&ROOM_BOLD_FONT, Ink::Red),
+                -1 => (&ROOM_BOLD_FONT, Ink::Yellow),
+                _ => (&ROOM_FONT, Ink::Black),
+            };
+            (0, vec![(format!("{c}°"), &ROOM_FONT, Ink::Black), (format!("{rh}%"), font, ink)])
+        }
     }
 }
 
+/// A detail's width: its icon and texts.
+fn detail_width(d: &Detail) -> i32 {
+    let (icon, texts) = detail_parts(d);
+    let icon = if icon > 0 { icon + ICON_GAP } else { 0 };
+    icon + texts.iter().map(|(s, f, _)| text_width(f, s)).sum::<i32>() + ROOM_GAP * (texts.len() as i32 - 1)
+}
+
 fn tab_width(details: &[Detail]) -> i32 {
-    let content: i32 = details.iter().map(detail_parts).map(|(icon, s, font, _)| icon + ICON_GAP + text_width(font, &s)).sum();
-    2 * TAB_PAD + content + DETAIL_GAP * (details.len() as i32 - 1).max(0)
+    2 * TAB_PAD + details.iter().map(detail_width).sum::<i32>() + DETAIL_GAP * (details.len() as i32 - 1).max(0)
+}
+
+fn has_room(details: &[Detail]) -> bool {
+    details.iter().any(|d| matches!(d, Detail::Room(..)))
 }
 
 /// Where the weather tab goes for these `details` (sized to fit them), or
-/// `None` if there is nothing to show.
+/// `None` if there is nothing to show: with the room, from the weather
+/// box's left edge (moved left when wider than the box); without, at its
+/// right end.
 pub fn weather_tab_rect(details: &[Detail]) -> Option<Rectangle> {
     if details.is_empty() {
         return None;
     }
     let w = tab_width(details);
+    let h = if has_room(details) { ROOM_TAB_H } else { TAB_H };
     let b = weather_rect();
     let right = b.top_left.x + b.size.width as i32;
-    Some(Rectangle::new(Point::new(right - w, b.top_left.y - TAB_H as i32 + TAB_OVERLAP), Size::new(w as u32, TAB_H)))
+    let x = if has_room(details) { b.top_left.x.min(right - w) } else { right - w };
+    Some(Rectangle::new(Point::new(x, b.top_left.y - h as i32 + TAB_OVERLAP), Size::new(w as u32, h)))
 }
 
-/// The weather 4 h ahead (see `details`): icons and values in a white tab
-/// sitting on the weather box.
-pub fn draw_weather_tab(fb: &mut FrameBuffer, slot: Option<&HourSlot>) {
-    let details = details(slot);
+/// The room's temperature and humidity and the weather 4 h ahead (see
+/// `details`): icons and values in one white tab sitting on the weather box.
+pub fn draw_weather_tab(fb: &mut FrameBuffer, slot: Option<&HourSlot>, room: Option<(f32, f32)>) {
+    let details = details(slot, room);
     let Some(r) = weather_tab_rect(&details) else { return };
     let mut t = frame(fb, &r, Backdrop::Solid);
     let pen = Pen { halo: false };
     let mut x = r.top_left.x + TAB_PAD;
-    let y = r.top_left.y;
+    // all texts on one baseline; without the room as the small text set from 3 px below the top
+    let base =
+        if has_room(&details) { r.top_left.y + ROOM_TAB_H as i32 - ROOM_BASE } else { r.top_left.y + 3 + SMALL_FONT.get_ascent() as i32 };
+    // the icons as high as the small text
+    let icon_top = base - SMALL_FONT.get_ascent() as i32;
     for d in &details {
-        let (icon_w, label, font, ink) = detail_parts(d);
+        let (icon_w, texts) = detail_parts(d);
         match d {
-            Detail::Humidity(_) => droplet_icon(&mut t, Point::new(x, y + 3)),
-            Detail::Wind(_) => wind_icon(&mut t, Point::new(x, y + 3)),
+            Detail::Humidity(_) => droplet_icon(&mut t, Point::new(x, icon_top)),
+            Detail::Wind(_) => wind_icon(&mut t, Point::new(x, icon_top)),
+            Detail::Room(..) => {}
         }
-        x += icon_w + ICON_GAP;
-        pen.text(&mut t, font, &label, Point::new(x, y + 3), HorizontalAlignment::Left, ink);
-        x += text_width(font, &label) + DETAIL_GAP;
+        if icon_w > 0 {
+            x += icon_w + ICON_GAP;
+        }
+        for (s, font, ink) in texts {
+            pen.text_on(&mut t, font, &s, Point::new(x, base), HorizontalAlignment::Left, ink);
+            x += text_width(font, &s) + ROOM_GAP;
+        }
+        x += DETAIL_GAP - ROOM_GAP;
     }
 }
 
@@ -525,54 +573,6 @@ fn droplet_icon<D: DrawTarget<Color = Ink>>(t: &mut D, p: Point) {
     let blue = PrimitiveStyle::with_fill(Ink::Blue);
     let _ = Triangle::new(p + Point::new(4, 0), p + Point::new(0, 7), p + Point::new(8, 7)).into_styled(blue).draw(t);
     let _ = Circle::new(p + Point::new(0, 3), 9).into_styled(blue).draw(t);
-}
-
-// the room: a white box on the weather box's top edge (left end)
-const ROOM_H: u32 = 27;
-/// The digits' baseline above the room box's bottom.
-const ROOM_BASE: i32 = 5;
-/// Between the temperature and the humidity, and from the weather tab.
-const ROOM_GAP: i32 = 6;
-
-/// The room's texts: the temperature (whole °C) and the humidity (%), each
-/// with its font and ink: damp bold red (the panel has no purple), dry bold
-/// yellow (`room_watch::NORMAL_RH_PCT`), else black.
-fn room_parts(c: f32, rh: f32) -> [(String, &'static FontRenderer, Ink); 2] {
-    let rh = rh.round().clamp(0.0, 100.0) as u8;
-    let (font, ink) = match crate::room_watch::band(rh) {
-        1 => (&ROOM_BOLD_FONT, Ink::Red),
-        -1 => (&ROOM_BOLD_FONT, Ink::Yellow),
-        _ => (&ROOM_FONT, Ink::Black),
-    };
-    [(format!("{}°", c.round() as i32), &ROOM_FONT, Ink::Black), (format!("{rh}%"), font, ink)]
-}
-
-/// Where the room box goes: on the weather box's top border, from its left
-/// edge, moved left to stay clear of the weather tab (`tab`) when it is wide.
-pub fn room_rect(c: f32, rh: f32, tab: Option<&Rectangle>) -> Rectangle {
-    let parts = room_parts(c, rh);
-    let w = 2 * TAB_PAD + parts.iter().map(|(s, f, _)| text_width(f, s)).sum::<i32>() + ROOM_GAP;
-    let b = weather_rect();
-    let mut x = b.top_left.x;
-    if let Some(tab) = tab {
-        x = x.min(tab.top_left.x - ROOM_GAP - w);
-    }
-    Rectangle::new(Point::new(x, b.top_left.y - ROOM_H as i32 + TAB_OVERLAP), Size::new(w as u32, ROOM_H))
-}
-
-/// The room's temperature and humidity (`room`, from the device's sensor),
-/// big, e.g. "22° 74%", in a white box on the weather box; `None`: nothing.
-pub fn draw_room(fb: &mut FrameBuffer, room: Option<(f32, f32)>, slot: Option<&HourSlot>) {
-    let Some((c, rh)) = room else { return };
-    let r = room_rect(c, rh, weather_tab_rect(&details(slot)).as_ref());
-    let mut t = frame(fb, &r, Backdrop::Solid);
-    let pen = Pen { halo: false };
-    let mut x = r.top_left.x + TAB_PAD;
-    let base = r.top_left.y + ROOM_H as i32 - ROOM_BASE;
-    for (s, font, ink) in room_parts(c, rh) {
-        pen.text_on(&mut t, font, &s, Point::new(x, base), HorizontalAlignment::Left, ink);
-        x += text_width(font, &s) + ROOM_GAP;
-    }
 }
 
 /// 14x11 wind: three gusts, the top one curling up at its end.
@@ -1146,36 +1146,35 @@ mod tests {
     fn tab_shows_humidity_and_wind_not_precipitation() {
         let h = |s: &str| Detail::Humidity(s.into());
         let w = |s: &str| Detail::Wind(s.into());
-        assert_eq!(details(Some(&ahead(Some(85), Some(41.4)))), [h("85%"), w("41 km/h")]);
-        assert_eq!(details(Some(&ahead(None, Some(30.0)))), [w("30 km/h")], "unknown values are left out");
-        assert_eq!(details(Some(&ahead(None, None))), []);
+        assert_eq!(details(Some(&ahead(Some(85), Some(41.4))), None), [h("85%"), w("41 km/h")]);
+        assert_eq!(details(Some(&ahead(None, Some(30.0))), None), [w("30 km/h")], "unknown values are left out");
+        assert_eq!(details(Some(&ahead(None, None)), None), []);
     }
 
     #[test]
     fn tab_shows_only_unusual_values() {
         let h = |s: &str| Detail::Humidity(s.into());
         let w = |s: &str| Detail::Wind(s.into());
-        assert_eq!(details(Some(&ahead(Some(61), Some(11.0)))), [], "normal humidity, light wind: no tab");
-        assert_eq!(details(Some(&ahead(Some(75), Some(29.9)))), []);
-        assert_eq!(details(Some(&ahead(Some(50), Some(0.0)))), []);
-        assert_eq!(details(Some(&ahead(Some(49), Some(12.0)))), [h("49%")], "dry");
-        assert_eq!(details(Some(&ahead(Some(76), Some(12.0)))), [h("76%")], "muggy");
-        assert_eq!(details(Some(&ahead(Some(60), Some(35.0)))), [w("35 km/h")], "windy");
+        assert_eq!(details(Some(&ahead(Some(61), Some(11.0))), None), [], "normal humidity, light wind: no tab");
+        assert_eq!(details(Some(&ahead(Some(75), Some(29.9))), None), []);
+        assert_eq!(details(Some(&ahead(Some(50), Some(0.0))), None), []);
+        assert_eq!(details(Some(&ahead(Some(49), Some(12.0))), None), [h("49%")], "dry");
+        assert_eq!(details(Some(&ahead(Some(76), Some(12.0))), None), [h("76%")], "muggy");
+        assert_eq!(details(Some(&ahead(Some(60), Some(35.0))), None), [w("35 km/h")], "windy");
     }
 
     #[test]
     fn a_tab_too_wide_for_the_box_leaves_the_outdoor_humidity_out() {
-        let d = details(Some(&ahead(Some(100), Some(99.0))));
+        let d = details(Some(&ahead(Some(100), Some(99.0))), None);
         assert!(weather_tab_rect(&d).unwrap().size.width <= weather_rect().size.width, "{d:?}");
-        assert_eq!(details(Some(&ahead(Some(90), Some(45.0)))), [Detail::Humidity("90%".into()), Detail::Wind("45 km/h".into())]);
+        assert_eq!(details(Some(&ahead(Some(90), Some(45.0))), None), [Detail::Humidity("90%".into()), Detail::Wind("45 km/h".into())]);
     }
 
-    /// The room drawn alone (`slot`: the hour of the weather tab), with the
-    /// rectangle it may draw in.
+    /// The tab drawn with the room in it (`slot`: the hour ahead), and where it goes.
     fn room(c: f32, rh: f32, slot: Option<&HourSlot>) -> (FrameBuffer, Rectangle) {
         let mut fb = FrameBuffer::new(Ink::Green);
-        draw_room(&mut fb, Some((c, rh)), slot);
-        (fb, room_rect(c, rh, weather_tab_rect(&details(slot)).as_ref()))
+        draw_weather_tab(&mut fb, slot, Some((c, rh)));
+        (fb, weather_tab_rect(&details(slot, Some((c, rh)))).unwrap())
     }
 
     fn count_in(fb: &FrameBuffer, r: &Rectangle, ink: Ink) -> usize {
@@ -1186,7 +1185,18 @@ mod tests {
     }
 
     #[test]
-    fn room_sits_in_a_white_box_on_the_weather_box_left_end() {
+    fn tab_shows_the_room_first_then_the_outdoor_values() {
+        let (h, w) = (|s: &str| Detail::Humidity(s.into()), |s: &str| Detail::Wind(s.into()));
+        let room = Some((22.4, 73.6));
+        assert_eq!(details(None, room), [Detail::Room(22, 74)], "no forecast: the room still");
+        assert_eq!(details(Some(&ahead(Some(61), Some(11.0))), room), [Detail::Room(22, 74)], "a normal day: the room still");
+        assert_eq!(details(Some(&ahead(Some(85), Some(41.4))), room), [Detail::Room(22, 74), h("85%"), w("41 km/h")]);
+        assert_eq!(details(Some(&ahead(Some(90), Some(45.0))), Some((-0.6, 100.4))), [Detail::Room(-1, 100), h("90%"), w("45 km/h")]);
+        assert_eq!(details(Some(&ahead(Some(61), None)), None), [], "no sensor reading: nothing for the room");
+    }
+
+    #[test]
+    fn tab_with_the_room_sits_on_the_weather_box_left_end() {
         let (fb, r) = room(22.4, 73.6, None);
         untouched_outside(&fb, &r);
         let b = weather_rect();
@@ -1196,9 +1206,6 @@ mod tests {
         assert!(count_in(&fb, &r, Ink::Black) > 100, "outline and digits");
         assert_ne!(fb.as_bytes(), room(23.0, 73.6, None).0.as_bytes(), "the temperature");
         assert_ne!(fb.as_bytes(), room(22.4, 72.0, None).0.as_bytes(), "the humidity");
-        let mut none = FrameBuffer::new(Ink::Green);
-        draw_room(&mut none, None, None);
-        assert_eq!(none.as_bytes(), FrameBuffer::new(Ink::Green).as_bytes(), "no sensor reading: nothing");
     }
 
     #[test]
@@ -1207,20 +1214,22 @@ mod tests {
     }
 
     #[test]
-    fn room_digits_keep_clear_of_a_wide_tab() {
+    fn one_tab_holds_the_room_and_the_outdoor_values() {
         for (c, rh) in [(22.0, 74.0), (-10.0, 100.0), (35.0, 100.0)] {
             let slot = ahead(Some(100), Some(99.0));
             let (fb, r) = room(c, rh, Some(&slot));
-            let tab = weather_tab_rect(&details(Some(&slot))).unwrap();
-            assert!(r.bottom_right().unwrap().x < tab.top_left.x, "{r:?} {tab:?}");
+            let b = weather_rect();
+            assert_eq!(r.bottom_right().unwrap().x, b.bottom_right().unwrap().x, "wider than the box: ends at its right edge");
             assert!(r.top_left.x >= 0, "on the screen");
             untouched_outside(&fb, &r);
+            assert_eq!(count_in(&fb, &r, Ink::Green), 0, "one white box");
+            assert!(count_in(&fb, &r, Ink::Blue) > 20, "the outdoor droplet");
         }
     }
 
     #[test]
     fn room_humidity_is_bold_red_when_damp_bold_yellow_when_dry() {
-        // the digits' pixels: (any red, any yellow, black ones, red and yellow ones)
+        // the tab's pixels: (any red, any yellow, black ones, red and yellow ones)
         let ink_of = |rh: f32| {
             let (fb, r) = room(22.0, rh, None);
             let n = |ink| count_in(&fb, &r, ink);
@@ -1231,30 +1240,30 @@ mod tests {
         assert!(!ink_of(80.0).0 && !ink_of(60.0).1, "the limits are normal");
         assert!(ink_of(81.0).0 && !ink_of(81.0).1, "damp: red");
         assert!(ink_of(59.0).1 && !ink_of(59.0).0, "dry: yellow");
-        // the black of the plain humidity: the normal digits' less the
-        // coloured ones' (where only the temperature is black)
+        // the black of the plain humidity: the normal tab's less the
+        // coloured one's (where only the temperature and outline are black)
         let plain = ink_of(80.0).2 - ink_of(81.0).2;
         assert!(ink_of(81.0).3 > plain, "bold: thicker than {plain} px");
     }
 
     #[test]
     fn tab_sits_on_the_weather_box_right_end() {
-        let (b, wide) = (weather_rect(), details(Some(&ahead(Some(100), Some(188.0)))));
+        let (b, wide) = (weather_rect(), details(Some(&ahead(Some(100), Some(188.0))), None));
         let r = weather_tab_rect(&wide).unwrap();
         assert_eq!(r.bottom_right().unwrap().x, b.bottom_right().unwrap().x, "right edges line up");
         assert_eq!(r.top_left.y + r.size.height as i32, b.top_left.y + TAB_OVERLAP, "on the box's top border");
-        let narrow = weather_tab_rect(&details(Some(&ahead(Some(95), None)))).unwrap();
+        let narrow = weather_tab_rect(&details(Some(&ahead(Some(95), None)), None)).unwrap();
         assert!(narrow.size.width < r.size.width, "sized to what it shows");
         assert_eq!(weather_tab_rect(&[]), None);
         let mut fb = FrameBuffer::new(Ink::Green);
-        draw_weather_tab(&mut fb, Some(&ahead(Some(100), Some(188.0))));
+        draw_weather_tab(&mut fb, Some(&ahead(Some(100), Some(188.0))), None);
         untouched_outside(&fb, &r);
         let blue = (0..r.size.height).flat_map(|y| (0..r.size.width).map(move |x| (x, y)));
         let count = |ink| blue.clone().filter(|&(x, y)| fb.get(r.top_left.x as u32 + x, r.top_left.y as u32 + y) == ink).count();
         assert!(count(Ink::Blue) > 20, "droplet");
         assert_eq!(count(Ink::Green), 0, "white box, no photo inside");
         let mut none = FrameBuffer::new(Ink::Green);
-        draw_weather_tab(&mut none, Some(&ahead(None, None)));
+        draw_weather_tab(&mut none, Some(&ahead(None, None)), None);
         assert_eq!(none.as_bytes(), FrameBuffer::new(Ink::Green).as_bytes(), "nothing to show: no tab");
     }
 
@@ -1335,7 +1344,7 @@ mod tests {
     }
 
     #[test]
-    fn the_boxes_in_a_row_cover_at_most_20_percent() {
+    fn the_boxes_in_a_row_cover_at_most_21_percent() {
         let (e, w) = (events_rect(), weather_rect());
         let (c, d) = (spend_rect(0, 2), spend_rect(1, 2));
         for r in [c, d, w] {
@@ -1351,13 +1360,14 @@ mod tests {
         assert_eq!(left_margin, right_margin, "not symmetric");
         let bottom = HEIGHT as i32 - 1 - e.bottom_right().unwrap().y;
         assert!((0..=16).contains(&bottom), "not at the bottom: {bottom}");
-        // with the weather tab at its widest (up to 99 km/h; the rows it shares with the box count once)
-        let widest = [details(Some(&ahead(Some(100), Some(99.0))))];
-        let tab = widest.iter().filter_map(|d| weather_tab_rect(d)).max_by_key(|r| r.size.width).unwrap();
-        assert!(tab.top_left.x >= w.top_left.x, "the tab stays over the weather box");
+        // with the weather tab at its widest (the room, up to 99 km/h; the rows it shares with the box count once)
+        let widest = details(Some(&ahead(Some(100), Some(99.0))), Some((-10.0, 100.0)));
+        let tab = weather_tab_rect(&widest).unwrap();
+        assert!(tab.top_left.x > one.top_left.x, "the tab stays clear of the spend boxes' left one");
         let covered = [e, c, d, w].iter().map(|r| r.size.width * r.size.height).sum::<u32>()
             + tab.size.width * (tab.size.height - TAB_OVERLAP as u32);
-        assert!(covered * 5 <= WIDTH * HEIGHT, "boxes cover {covered} px, more than 20 %");
+        // 20 % for the boxes and the outdoor tab; the room's big digits in it add up to 1 % more
+        assert!(covered * 100 <= WIDTH * HEIGHT * 21, "boxes cover {covered} px, more than 21 %");
     }
 
     fn spending(r: &Rectangle, name: &str, spend: Option<&Spend>) -> FrameBuffer {

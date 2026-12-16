@@ -13,8 +13,8 @@ use crate::dither::{dither_area, veil_inks};
 use crate::framebuf::FrameBuffer;
 use crate::info::Info;
 use crate::layout::{
-    draw_battery, draw_events_box, draw_photo_counter, draw_photo_date, draw_room, draw_weather_box, draw_weather_tab, events_rect,
-    weather_rect, Backdrop, EventsInfo,
+    draw_battery, draw_events_box, draw_photo_counter, draw_photo_date, draw_weather_box, draw_weather_tab, events_rect, weather_rect,
+    Backdrop, EventsInfo,
 };
 use crate::room_watch::{self, Room};
 use crate::schedule::{self, UpdatePlan, WakePlan};
@@ -1007,10 +1007,9 @@ pub fn compose(
     let forecast = info.forecast.as_ref().and_then(|f| f.window(now));
     draw_weather_box(&mut fb, forecast, outdoor, Some(now_hm), backdrop);
     // in a tab on the box: unusual humidity or strong wind at the third
-    // column (+6 h); above its left end, big, the room's temperature and humidity
+    // column (+6 h), after the room's temperature and humidity (big)
     let ahead = info.forecast.as_ref().and_then(|f| f.window(now)).and_then(|mut w| w.nth(2));
-    draw_weather_tab(&mut fb, ahead);
-    draw_room(&mut fb, r.room_c.zip(r.room_rh), ahead);
+    draw_weather_tab(&mut fb, ahead, r.room_c.zip(r.room_rh));
     draw_events_box(
         &mut fb,
         &EventsInfo { date: &today.day_label(), status, events: agenda.events.as_deref(), tomorrow: agenda.tomorrow, sun },
