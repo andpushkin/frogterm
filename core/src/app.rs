@@ -16,6 +16,7 @@ use crate::layout::{
     draw_battery, draw_events_box, draw_photo_counter, draw_photo_date, draw_weather_box, draw_weather_tab, events_rect, weather_rect,
     Backdrop, EventsInfo,
 };
+use crate::room_watch::{self, Room};
 use crate::schedule::{self, UpdatePlan, WakePlan};
 use crate::settings_screen::draw_settings_screen;
 use crate::spend::Account;
@@ -80,6 +81,9 @@ pub struct State {
     /// The battery level over the last week since the last charge (the days
     /// left in the battery icon).
     pub battery: battery::History,
+    /// The room values on the panel (`None`: none shown): the low-power
+    /// core wakes the device when the room differs (`room_watch`).
+    pub shown_room: Option<Room>,
 }
 
 /// On the charger the battery on the screen is brought up to date this often.
@@ -396,6 +400,7 @@ pub fn show_settings(
     let mut fb = FrameBuffer::new(crate::framebuf::Ink::White);
     draw_settings_screen(&mut fb, network, address, firmware);
     dev.show(fb)?;
+    state.shown_room = None;
     if let Some(now) = now {
         state.last_refresh = Some(now);
     }
@@ -511,6 +516,38 @@ fn watch_charge(state: &mut State, now: Option<i64>, charging: bool, drawn: bool
     }
 }
 
+/// The room as the screen shows it (rounded humidity), if both are known.
+pub fn room_of(r: &Readings) -> Option<Room> {
+    let (c, rh) = (r.room_c?, r.room_rh?);
+    Some(Room { centi_c: (c * 100.0).round() as i32, rh_pct: rh.round().clamp(0.0, 100.0) as u8 })
+}
+
+/// The room values `compose` draws: with the boxes, not under the
+/// low-battery warning, both known.
+fn shown_room(cfg: &Config, r: &Readings) -> Option<Room> {
+    let warning = r.battery_mv.is_some_and(battery::too_low_to_sync);
+    room_of(r).filter(|_| cfg.show_boxes && !warning)
+}
+
+/// Woken by the low-power core, which found the room changed: the photo on
+/// the panel drawn again (as `redraw`, without the beep) if this core's
+/// own reading confirms it and the panel does not rest; else back to sleep
+/// until the planned wake. Returns the seconds to sleep.
+pub fn room_wake(dev: &mut impl Device, state: &mut State, cfg: &Config, r: Readings) -> u64 {
+    let r = note_battery(dev, state, r);
+    let now = r.now.or_else(|| dev.clock());
+    let confirmed = matches!((state.shown_room, room_of(&r)), (Some(shown), Some(room)) if room_watch::changed(shown, room));
+    let rest = now.filter(|_| cfg.panel_rest).and_then(|now| resting(now, state));
+    log::info!("room wake: shown {:?}, now {:?}, changed {confirmed}, rest {rest:?}", state.shown_room, room_of(&r));
+    if !confirmed || rest.is_some() {
+        let secs = now.map_or_else(schedule::when_time_unknown, |now| (state.target - now).max(1) as u64);
+        let (led, secs) = led_while_asleep(now, state, secs);
+        dev.led(led);
+        return secs;
+    }
+    redraw_photo(dev, state, cfg, r, false)
+}
+
 /// The photo on the panel drawn again (current battery, weather, events);
 /// with `beep` the final beep says if that worked (a redraw asked for).
 fn redraw_photo(dev: &mut impl Device, state: &mut State, cfg: &Config, r: Readings, beep: bool) -> u64 {
@@ -532,6 +569,7 @@ fn redraw_photo(dev: &mut impl Device, state: &mut State, cfg: &Config, r: Readi
             match dev.show(fb) {
                 Ok(()) => {
                     state.last_refresh = Some(now);
+                    state.shown_room = shown_room(cfg, &r);
                     true
                 }
                 Err(e) => {
@@ -709,6 +747,7 @@ fn browse(
     state.current = slot;
     state.seen = stock::mark(state.seen, slot);
     state.last_refresh = Some(now);
+    state.shown_room = shown_room(cfg, &r);
     Ok(())
 }
 
@@ -722,7 +761,10 @@ fn show_current(dev: &mut impl Device, state: &mut State, cfg: &Config, now: Opt
     let info = dev.load_info().unwrap_or(Info::empty(tz::to_local(now).0));
     let fb = compose(cfg, photo, &info, now, r, (state.current + 1, state.stock_count), sync_failed, update_notice(state, now).as_deref());
     match dev.show(fb) {
-        Ok(()) => state.last_refresh = Some(now),
+        Ok(()) => {
+            state.last_refresh = Some(now);
+            state.shown_room = shown_room(cfg, &r);
+        }
         Err(e) => log::warn!("could not redraw the screen: {e:#}"),
     }
 }
@@ -801,6 +843,7 @@ fn update(
     state.current = slot;
     state.seen = stock::mark(state.seen, slot);
     state.last_refresh = Some(now);
+    state.shown_room = shown_room(cfg, &r);
     Ok(now)
 }
 
@@ -1194,6 +1237,85 @@ mod tests {
         assert_eq!(secs, schedule::PANEL_REST_SECS as u64, "busy while the panel rests");
         assert_eq!(dev.leds.last(), Some(&Led::On));
         assert_eq!(dev.saved, Some(st));
+    }
+
+    fn room(c: f32, rh: u8) -> Room {
+        Room { centi_c: (c * 100.0).round() as i32, rh_pct: rh }
+    }
+
+    fn in_room(now: i64, c: f32, rh: f32) -> Readings {
+        Readings { room_c: Some(c), room_rh: Some(rh), ..at(now) }
+    }
+
+    #[test]
+    fn every_draw_notes_the_room_it_shows() {
+        let (mut dev, mut st) = stocked(3);
+        run(&mut dev, &mut st, &cfg(), Wake::Button(Press::Next), in_room(T0, 21.4, 66.6));
+        assert_eq!(st.shown_room, Some(room(21.4, 67)), "browse");
+        redraw(&mut dev, &mut st, &cfg(), in_room(T0 + 600, 19.0, 70.0));
+        assert_eq!(st.shown_room, Some(room(19.0, 70)), "redraw");
+        run(&mut dev, &mut st, &cfg(), Wake::Button(Press::Update), in_room(T0 + 1200, 23.0, 50.0));
+        assert_eq!(st.shown_room, Some(room(23.0, 50)), "sync");
+        assert_eq!(dev.saved.as_ref().map(|s| s.shown_room), Some(st.shown_room), "saved");
+    }
+
+    #[test]
+    fn nothing_to_watch_without_room_values_on_the_screen() {
+        let (mut dev, mut st) = stocked(3);
+        redraw(&mut dev, &mut st, &Config { show_boxes: false, ..cfg() }, in_room(T0, 21.0, 60.0));
+        assert_eq!(st.shown_room, None, "the boxes off");
+        redraw(&mut dev, &mut st, &cfg(), Readings { room_rh: None, ..in_room(T0 + 600, 21.0, 60.0) });
+        assert_eq!(st.shown_room, None, "no humidity reading");
+        redraw(&mut dev, &mut st, &cfg(), Readings { battery_mv: Some(3290), ..in_room(T0 + 1200, 21.0, 60.0) });
+        assert_eq!(st.shown_room, None, "the low-battery warning");
+        redraw(&mut dev, &mut st, &cfg(), in_room(T0 + 1800, 21.0, 60.0));
+        assert!(st.shown_room.is_some());
+        show_settings(&mut dev, &mut st, AP_SSID, AP_ADDRESS, "112", Some(T0 + 2400)).unwrap();
+        assert_eq!(st.shown_room, None, "the settings screen");
+    }
+
+    #[test]
+    fn a_room_wake_draws_the_photo_again_when_the_room_changed() {
+        let (mut dev, mut st) = stocked(3);
+        st.current = 2;
+        st.target = T0 + 7200;
+        st.shown_room = Some(room(20.0, 70));
+        st.last_refresh = Some(T0 - 3600);
+        let secs = room_wake(&mut dev, &mut st, &cfg(), in_room(T0, 22.6, 70.0));
+        assert_eq!(dev.shown, vec![Some(2)], "the photo on the panel, not a new one");
+        assert!(dev.online_calls.is_empty(), "no Wi-Fi");
+        assert!(dev.beeps.is_empty(), "no beep");
+        assert_eq!(st.target, T0 + 7200, "the planned wake kept");
+        assert_eq!(st.shown_room, Some(room(22.6, 70)));
+        assert_eq!(secs, schedule::PANEL_REST_SECS as u64, "LED off when the rest ends");
+        assert_eq!(dev.saved, Some(st));
+    }
+
+    #[test]
+    fn a_room_wake_the_main_core_does_not_confirm_sleeps_on() {
+        let (mut dev, mut st) = stocked(3);
+        st.target = T0 + 7200;
+        st.shown_room = Some(room(20.0, 70));
+        st.last_refresh = Some(T0 - 3600);
+        let secs = room_wake(&mut dev, &mut st, &cfg(), in_room(T0, 21.0, 72.0));
+        assert!(dev.shown.is_empty());
+        assert_eq!(secs, 7200);
+        assert_eq!(dev.leds.last(), Some(&Led::Off));
+        let secs = room_wake(&mut dev, &mut st, &cfg(), Readings { room_c: None, ..in_room(T0, 30.0, 72.0) });
+        assert!(dev.shown.is_empty(), "no reading: nothing to compare");
+        assert_eq!(secs, 7200);
+    }
+
+    #[test]
+    fn a_room_wake_while_the_panel_rests_sleeps_on() {
+        let (mut dev, mut st) = stocked(3);
+        st.target = T0 + 7200;
+        st.shown_room = Some(room(20.0, 70));
+        st.last_refresh = Some(T0 - 60);
+        let secs = room_wake(&mut dev, &mut st, &cfg(), in_room(T0, 25.0, 90.0));
+        assert!(dev.shown.is_empty(), "the panel's rest wins");
+        assert_eq!(secs, 120, "the wake at the rest's end, as before");
+        assert_eq!(st.shown_room, Some(room(20.0, 70)), "still what is shown: the next check redraws");
     }
 
     #[test]

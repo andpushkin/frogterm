@@ -22,6 +22,7 @@ use frogterm_core::date::Date;
 use frogterm_core::framebuf::{FrameBuffer, Ink, HEIGHT, WIDTH};
 use frogterm_core::info::Info;
 use frogterm_core::photo_list::PhotoList;
+use frogterm_core::room_watch::Room;
 use frogterm_core::screen::{self, Slot};
 use frogterm_core::spend::{self, Login, Spend};
 use frogterm_core::weather::{self, Forecast};
@@ -804,7 +805,7 @@ const STATE_HEADER: &str = "frogterm-state v1";
 /// The device's NVS state as text (out/state.txt).
 fn state_to_text(s: &State) -> String {
     format!(
-        "{STATE_HEADER}\ntarget {}\nattempt {}\nstock {}\nseen {}\nrefreshed {}\ncurrent {}\nsync_failed {}\nready_beep {}\npending_sync {}\nstock_layout {}\nfirmware {}\nupdated {}\ncharge_at {}\nlow_battery_shown {}\nbattery {}\n",
+        "{STATE_HEADER}\ntarget {}\nattempt {}\nstock {}\nseen {}\nrefreshed {}\ncurrent {}\nsync_failed {}\nready_beep {}\npending_sync {}\nstock_layout {}\nfirmware {}\nupdated {}\ncharge_at {}\nlow_battery_shown {}\nbattery {}\nshown_room {}\n",
         s.target,
         s.attempt,
         s.stock_count,
@@ -823,7 +824,8 @@ fn state_to_text(s: &State) -> String {
             "-".into()
         } else {
             s.battery.samples.iter().map(|(t, p)| format!("{t}:{p}")).collect::<Vec<_>>().join(",")
-        }
+        },
+        s.shown_room.map_or("-".into(), |r| format!("{} {}", r.centi_c, r.rh_pct)),
     )
 }
 
@@ -850,6 +852,10 @@ fn state_from_text(text: &str) -> Option<State> {
             "updated" => s.updated_at = if v == "-" { None } else { Some(v.parse().ok()?) },
             "charge_at" => s.charge_at = if v == "-" { None } else { Some(v.parse().ok()?) },
             "low_battery_shown" => s.low_battery_shown = v == "1",
+            "shown_room" if v != "-" => {
+                let (c, rh) = v.split_once(' ')?;
+                s.shown_room = Some(Room { centi_c: c.parse().ok()?, rh_pct: rh.parse().ok()? });
+            }
             "battery" if v != "-" => {
                 for sample in v.split(',') {
                     let (t, p) = sample.split_once(':')?;
@@ -913,6 +919,7 @@ mod tests {
             charge_at: Some(1_795_591_800),
             low_battery_shown: true,
             battery: battery::History { samples: vec![(1_795_500_000, 90), (1_795_590_000, 88)] },
+            shown_room: Some(Room { centi_c: -150, rh_pct: 81 }),
         };
         assert_eq!(state_from_text(&state_to_text(&s)), Some(s));
         assert_eq!(state_from_text(&state_to_text(&State::default())), Some(State::default()));

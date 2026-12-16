@@ -12,6 +12,7 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use frogterm_core::album::{self, Photo};
 use frogterm_core::app::{self, Device, Led, Online, Readings, State, Via, Wake};
+use frogterm_core::room_watch::Room;
 use frogterm_core::beep::Tone;
 use frogterm_core::buttons::{Gesture, Press};
 use frogterm_core::calendar::{self, DayEvent, IcsScanner};
@@ -93,6 +94,10 @@ impl Nvs {
                 let mut buf = [0u8; battery::History::MAX_BYTES];
                 battery::History::from_bytes(nvs.get_blob("bat_hist", &mut buf)?.unwrap_or_default())
             },
+            shown_room: match (nvs.get_i32("room_c100")?, nvs.get_u8("room_rh")?) {
+                (Some(centi_c), Some(rh_pct)) => Some(Room { centi_c, rh_pct }),
+                _ => None,
+            },
         };
         let cfg = crate::settings::load(&nvs);
         Ok((Nvs { nvs, last_ap }, state, cfg))
@@ -132,6 +137,10 @@ impl Nvs {
         }
         let _ = nvs.set_u8("low_bat_shown", u8::from(s.low_battery_shown));
         let _ = nvs.set_blob("bat_hist", &s.battery.to_bytes());
+        let _ = match s.shown_room {
+            Some(r) => nvs.set_i32("room_c100", r.centi_c).and_then(|_| nvs.set_u8("room_rh", r.rh_pct)),
+            None => nvs.remove("room_c100").map(|_| ()),
+        };
         let _ = match s.charge_at {
             Some(t) => nvs.set_i64("charge_at", t),
             None => nvs.remove("charge_at").map(|_| ()),
