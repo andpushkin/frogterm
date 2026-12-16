@@ -527,10 +527,11 @@ fn droplet_icon<D: DrawTarget<Color = Ink>>(t: &mut D, p: Point) {
     let _ = Circle::new(p + Point::new(0, 3), 9).into_styled(blue).draw(t);
 }
 
-// the room: bare digits over the photo, above the weather box's left end
-/// Their baseline above the box's top edge (clear of it with the outline).
-const ROOM_LIFT: i32 = 3;
-/// Between the temperature and the humidity, and from the tab.
+// the room: a white box on the weather box's top edge (left end)
+const ROOM_H: u32 = 27;
+/// The digits' baseline above the room box's bottom.
+const ROOM_BASE: i32 = 5;
+/// Between the temperature and the humidity, and from the weather tab.
 const ROOM_GAP: i32 = 6;
 
 /// The room's texts: the temperature (whole °C) and the humidity (%), each
@@ -546,32 +547,30 @@ fn room_parts(c: f32, rh: f32) -> [(String, &'static FontRenderer, Ink); 2] {
     [(format!("{}°", c.round() as i32), &ROOM_FONT, Ink::Black), (format!("{rh}%"), font, ink)]
 }
 
-/// Where the room's digits go: from the weather box's left edge, moved left
-/// to stay clear of the weather tab (`tab`) when it is wide.
+/// Where the room box goes: on the weather box's top border, from its left
+/// edge, moved left to stay clear of the weather tab (`tab`) when it is wide.
 pub fn room_rect(c: f32, rh: f32, tab: Option<&Rectangle>) -> Rectangle {
     let parts = room_parts(c, rh);
-    let w = parts.iter().map(|(s, f, _)| text_width(f, s)).sum::<i32>() + ROOM_GAP;
+    let w = 2 * TAB_PAD + parts.iter().map(|(s, f, _)| text_width(f, s)).sum::<i32>() + ROOM_GAP;
     let b = weather_rect();
-    let mut x = b.top_left.x + PAD;
+    let mut x = b.top_left.x;
     if let Some(tab) = tab {
         x = x.min(tab.top_left.x - ROOM_GAP - w);
     }
-    let ascent = ROOM_FONT.get_ascent() as i32;
-    // one pixel of outline around
-    Rectangle::new(Point::new(x - 1, b.top_left.y - ROOM_LIFT - ascent - 1), Size::new(w as u32 + 2, ascent as u32 + 2))
+    Rectangle::new(Point::new(x, b.top_left.y - ROOM_H as i32 + TAB_OVERLAP), Size::new(w as u32, ROOM_H))
 }
 
 /// The room's temperature and humidity (`room`, from the device's sensor),
-/// big, e.g. "22° 74%": only the digits, outlined white, on the photo above
-/// the weather box; `None`: nothing.
+/// big, e.g. "22° 74%", in a white box on the weather box; `None`: nothing.
 pub fn draw_room(fb: &mut FrameBuffer, room: Option<(f32, f32)>, slot: Option<&HourSlot>) {
     let Some((c, rh)) = room else { return };
     let r = room_rect(c, rh, weather_tab_rect(&details(slot)).as_ref());
-    let pen = Pen { halo: true };
-    let mut x = r.top_left.x + 1;
-    let base = weather_rect().top_left.y - ROOM_LIFT;
+    let mut t = frame(fb, &r, Backdrop::Solid);
+    let pen = Pen { halo: false };
+    let mut x = r.top_left.x + TAB_PAD;
+    let base = r.top_left.y + ROOM_H as i32 - ROOM_BASE;
     for (s, font, ink) in room_parts(c, rh) {
-        pen.text_on(fb, font, &s, Point::new(x, base), HorizontalAlignment::Left, ink);
+        pen.text_on(&mut t, font, &s, Point::new(x, base), HorizontalAlignment::Left, ink);
         x += text_width(font, &s) + ROOM_GAP;
     }
 }
@@ -1187,14 +1186,14 @@ mod tests {
     }
 
     #[test]
-    fn room_digits_sit_on_the_photo_above_the_weather_box_left_end() {
+    fn room_sits_in_a_white_box_on_the_weather_box_left_end() {
         let (fb, r) = room(22.4, 73.6, None);
         untouched_outside(&fb, &r);
         let b = weather_rect();
-        assert!(r.bottom_right().unwrap().y < b.top_left.y, "above the box");
-        assert!(r.top_left.x >= b.top_left.x && r.top_left.x < b.top_left.x + PAD, "at its left end: {r:?}");
-        assert!(count_in(&fb, &r, Ink::Green) > 0, "no box: the photo shows between the digits");
-        assert!(count_in(&fb, &r, Ink::White) > 0, "outlined white");
+        assert_eq!(r.top_left.x, b.top_left.x, "left edges line up");
+        assert_eq!(r.top_left.y + r.size.height as i32, b.top_left.y + TAB_OVERLAP, "on the box's top border");
+        assert_eq!(count_in(&fb, &r, Ink::Green), 0, "white box, no photo inside");
+        assert!(count_in(&fb, &r, Ink::Black) > 100, "outline and digits");
         assert_ne!(fb.as_bytes(), room(23.0, 73.6, None).0.as_bytes(), "the temperature");
         assert_ne!(fb.as_bytes(), room(22.4, 72.0, None).0.as_bytes(), "the humidity");
         let mut none = FrameBuffer::new(Ink::Green);
