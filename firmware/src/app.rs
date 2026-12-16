@@ -443,6 +443,7 @@ fn run_inner() -> Result<std::convert::Infallible> {
 fn planned_sleep(secs: u64) -> ! {
     crate::serial::let_upload_finish();
     crate::ota::confirm();
+    log_stack("main", esp_idf_svc::sys::CONFIG_ESP_MAIN_TASK_STACK_SIZE as usize);
     deep_sleep(secs, schedule::arm_button(button_held()))
 }
 
@@ -569,11 +570,11 @@ fn log_heap(stage: &str) {
     }
 }
 
-/// The least stack the current thread has had left so far.
-fn log_stack(stage: &str) {
+/// The least stack the current thread (of `size` bytes) has had left so far.
+fn log_stack(stage: &str, size: usize) {
     // SAFETY: null = the calling task
     let left = unsafe { esp_idf_svc::sys::uxTaskGetStackHighWaterMark(std::ptr::null_mut()) };
-    log::info!("stack @{stage}: at least {left} bytes were left (of {BG_STACK})");
+    log::info!("stack @{stage}: at least {left} bytes were left (of {size})");
 }
 
 fn unix_now() -> Option<i64> {
@@ -592,14 +593,14 @@ fn online(cfg: &Config, net: &mut Net, now: i64, batch: u8, stored_list: Option<
         let spawn = |name: &str| std::thread::Builder::new().name(name.into()).stack_size(BG_STACK);
         let weather = spawn("weather").spawn_scoped(s, || {
             let forecast = fetch_weather(cfg);
-            log_stack("weather");
+            log_stack("weather", BG_STACK);
             let accounts = fetch_accounts(cfg, today);
-            log_stack("weather + spending");
+            log_stack("weather + spending", BG_STACK);
             (forecast, accounts)
         })?;
         let calendars = spawn("calendars").spawn_scoped(s, || {
             let events = fetch_calendars(cfg, today);
-            log_stack("calendars");
+            log_stack("calendars", BG_STACK);
             events
         })?;
         let screens = if batch > 0 {
@@ -781,7 +782,9 @@ fn random_screen(list: &mut PhotoList, store: &mut Store, now: i64) -> Result<Fr
                     std::thread::Builder::new().name("photo".into()).stack_size(BG_STACK).spawn_scoped(sc, move || {
                         let bytes = net::get_bytes(&url).with_context(|| format!("photo #{idx}"))?;
                         log::info!("photo #{idx} ({pw}x{ph}, taken {taken:?}) as {w}x{h}, {} KB", bytes.len() / 1024);
-                        jpeg::decode_rgb(&bytes, w, h)
+                        let rgb = jpeg::decode_rgb(&bytes, w, h);
+                        log_stack("photo", BG_STACK);
+                        rgb
                     })
                 })
                 .collect();
@@ -850,6 +853,7 @@ fn fetch_calendars(cfg: &Config, today: frogterm_core::date::Date) -> (Option<ca
                         scan_tomorrow.feed(c);
                         Ok(())
                     });
+                    log_stack("calendar", BG_STACK);
                     match r {
                         Ok(r) if r.status == 200 => Some((scan_today.finish(), scan_tomorrow.finish())),
                         Ok(r) => {
