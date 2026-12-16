@@ -5,9 +5,11 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use esp_idf_svc::sys;
 use frogterm_core::room_watch::{self, Room, Shared};
+use frogterm_core::tz;
 
 static PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ulp.bin"));
 // SHARED_OFFSET: `ULP_SHARED` in the program, from RTC slow memory's start
@@ -22,6 +24,8 @@ const SCL: i32 = 20;
 static FRESH: AtomicBool = AtomicBool::new(true);
 /// The room on the panel, as last saved (`watch`): what the watch compares with.
 static SHOWN: Mutex<Option<Room>> = Mutex::new(None);
+/// The RTC's time at the start of the wake and when it was read (`clock`).
+static CLOCK: Mutex<Option<(i64, Instant)>> = Mutex::new(None);
 
 fn shared() -> *mut Shared {
     (RTC_SLOW_MEM + SHARED_OFFSET) as *mut Shared
@@ -53,13 +57,14 @@ pub fn on_boot() -> bool {
     if s.magic == room_watch::MAGIC {
         let last = room_watch::from_raw(s.last_t_raw as u16, s.last_rh_raw as u16);
         log::info!(
-            "room watch: woke us {woke}; shown {:?} (armed {}), last read {last:?}, reads {} ok {} failed, wakes {}, runs {}",
+            "room watch: woke us {woke}; shown {:?} (armed {}), last read {last:?}, reads {} ok {} failed, wakes {}, runs {}, day tick {}",
             s.shown(),
             s.armed,
             s.reads_ok,
             s.reads_failed,
             s.wakes,
-            s.runs
+            s.runs,
+            s.day_tick
         );
     } else {
         log::info!("room watch: not loaded (wake cause {cause})");
@@ -73,6 +78,21 @@ pub fn watch(shown: Option<Room>) {
     if let Ok(mut s) = SHOWN.lock() {
         *s = shown;
     }
+}
+
+/// The time read from the RTC at `read`: the watch's time of day (its quiet
+/// hours) is taken from it.
+pub fn clock(now: Option<i64>, read: Instant) {
+    if let Ok(mut c) = CLOCK.lock() {
+        *c = now.map(|t| (t, read));
+    }
+}
+
+/// The time now: the RTC's, else the system clock if it was set.
+fn now() -> Option<i64> {
+    let rtc = CLOCK.lock().ok().and_then(|c| *c).map(|(t, read)| t + read.elapsed().as_secs() as i64);
+    let system = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs() as i64).filter(|&t| t > 1_700_000_000);
+    rtc.or(system)
 }
 
 /// Before deep sleep: with a room on the panel, the ULP given the pins (RTC
@@ -107,6 +127,8 @@ pub fn arm() {
         core::ptr::addr_of_mut!((*s).shown_centi_c).write_volatile(room.centi_c);
         core::ptr::addr_of_mut!((*s).shown_rh).write_volatile(u32::from(room.rh_pct));
         core::ptr::addr_of_mut!((*s).runs).write_volatile(0);
+        let day_tick = now().map_or(room_watch::NO_CLOCK, |t| room_watch::tick_before(tz::to_local(t).1));
+        core::ptr::addr_of_mut!((*s).day_tick).write_volatile(day_tick);
         core::ptr::addr_of_mut!((*s).armed).write_volatile(1);
         let started = if fresh {
             sys::ulp_riscv_run()
@@ -119,6 +141,8 @@ pub fn arm() {
         let powered =
             sys::esp_sleep_pd_config(sys::esp_sleep_pd_domain_t_ESP_PD_DOMAIN_RTC_PERIPH, sys::esp_sleep_pd_option_t_ESP_PD_OPTION_ON);
         let armed = sys::esp_sleep_enable_ulp_wakeup();
-        log::info!("room watch: on for {room:?} (period {period}, started {started}, RTC_PERIPH {powered}, wake {armed})");
+        log::info!(
+            "room watch: on for {room:?}, day tick {day_tick} (period {period}, started {started}, RTC_PERIPH {powered}, wake {armed})"
+        );
     }
 }

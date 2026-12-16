@@ -3,6 +3,7 @@
 //! `READ_EVERY_RUNS`-th run reads the SHT4x on GPIO19 (SDA) / GPIO20 (SCL),
 //! by bit-banging (ESP-IDF's RTC I2C only has GPIO0-3), and wakes the main
 //! core if the room differs from what the screen shows (`room_watch`).
+//! From 23:00 to 05:00 it does nothing.
 #![no_std]
 #![no_main]
 
@@ -159,6 +160,11 @@ fn halt() -> ! {
 fn main() -> ! {
     // SAFETY: the main core sleeps while this core runs
     let s = unsafe { &mut *core::ptr::addr_of_mut!(ULP_SHARED) };
+    // the time of day kept by counting runs: from 23:00 to 05:00 nothing
+    s.day_tick = room_watch::next_tick(s.day_tick);
+    if room_watch::quiet(s.day_tick) {
+        halt();
+    }
     // the first run comes at once when the timer starts, while the main core
     // is still going to sleep: it only counts
     s.runs += 1;

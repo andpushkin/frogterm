@@ -31,6 +31,37 @@ pub const MAX_RH_PCT: u8 = 5;
 pub const PERIOD_SECS: u32 = 120;
 pub const READ_EVERY_RUNS: u32 = 15;
 
+/// The ULP's runs in a day: it keeps the time of day (`Shared::day_tick`)
+/// by counting them.
+pub const TICKS_PER_DAY: u32 = 86_400 / PERIOD_SECS;
+/// From 23:00 to 05:00 local the watch does nothing (owner).
+pub const QUIET_FROM_SECS: u32 = 23 * 3600;
+pub const QUIET_UNTIL_SECS: u32 = 5 * 3600;
+/// `Shared::day_tick` when the time is unknown: never quiet.
+pub const NO_CLOCK: u32 = u32::MAX;
+
+/// What the main core sets `Shared::day_tick` to when it arms the watch
+/// at `secs_of_day` local: one before the tick of now, which the run at
+/// once when the timer starts advances to.
+pub fn tick_before(secs_of_day: u32) -> u32 {
+    (secs_of_day / PERIOD_SECS + TICKS_PER_DAY - 1) % TICKS_PER_DAY
+}
+
+/// The next run's tick.
+pub fn next_tick(tick: u32) -> u32 {
+    if tick == NO_CLOCK {
+        NO_CLOCK
+    } else {
+        (tick + 1) % TICKS_PER_DAY
+    }
+}
+
+/// The run at this tick is in the night's quiet hours.
+pub fn quiet(tick: u32) -> bool {
+    let secs = tick.saturating_mul(PERIOD_SECS);
+    tick != NO_CLOCK && !(QUIET_UNTIL_SECS..QUIET_FROM_SECS).contains(&secs)
+}
+
 /// -1 dry, 0 normal, 1 damp (`NORMAL_RH_PCT`).
 pub fn band(rh_pct: u8) -> i8 {
     if rh_pct < *NORMAL_RH_PCT.start() {
@@ -77,10 +108,12 @@ pub struct Shared {
     pub last_rh_raw: u32,
     /// Wakes sent to the main core.
     pub wakes: u32,
+    /// The time of day in runs (`tick_before`, `next_tick`), or `NO_CLOCK`.
+    pub day_tick: u32,
 }
 
 /// "RW" + layout version.
-pub const MAGIC: u32 = 0x5257_0001;
+pub const MAGIC: u32 = 0x5257_0002;
 
 impl Shared {
     pub const fn new() -> Shared {
@@ -95,6 +128,7 @@ impl Shared {
             last_t_raw: 0,
             last_rh_raw: 0,
             wakes: 0,
+            day_tick: NO_CLOCK,
         }
     }
 
@@ -160,8 +194,34 @@ mod tests {
     }
 
     #[test]
-    fn shared_layout_is_ten_words() {
-        assert_eq!(core::mem::size_of::<Shared>(), 40);
+    fn quiet_from_23_to_5() {
+        let at = |h: u32, m: u32| (h * 3600 + m * 60) / PERIOD_SECS;
+        assert!(!quiet(at(22, 58)) && quiet(at(23, 0)) && quiet(at(0, 0)) && quiet(at(4, 58)) && !quiet(at(5, 0)));
+        assert!(!quiet(NO_CLOCK), "the time unknown: watched");
+        assert_eq!(next_tick(NO_CLOCK), NO_CLOCK);
+    }
+
+    #[test]
+    fn counted_runs_keep_the_time_of_day() {
+        // armed at any time: run k (the first at once) is at that time + k periods
+        for armed in [0, 3 * 3600 + 17, 22 * 3600 + 50 * 60, 86_399] {
+            let mut tick = tick_before(armed);
+            for k in 0..3 * TICKS_PER_DAY {
+                tick = next_tick(tick);
+                let secs = (armed + k * PERIOD_SECS) % 86_400;
+                let night = !(QUIET_UNTIL_SECS..QUIET_FROM_SECS).contains(&secs);
+                // within one period of the boundaries the tick rounds down
+                let near = |b: u32| secs.abs_diff(b) < PERIOD_SECS;
+                if !near(QUIET_FROM_SECS) && !near(QUIET_UNTIL_SECS) {
+                    assert_eq!(quiet(tick), night, "armed {armed}, run {k}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_layout_is_eleven_words() {
+        assert_eq!(core::mem::size_of::<Shared>(), 44);
         assert_eq!(Shared::new().magic, MAGIC);
     }
 }

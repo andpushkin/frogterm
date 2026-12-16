@@ -344,6 +344,7 @@ fn run_inner() -> Result<std::convert::Infallible> {
         }
     };
     log::info!("RTC {rtc_now:?}");
+    crate::ulp::clock(rtc_now, rtc_read);
 
     // left held 10 s: the boxes on or off and the photo drawn again; while
     // the panel rests nothing changes (the busy pips, as for any press)
