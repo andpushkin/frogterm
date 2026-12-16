@@ -12,7 +12,6 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use frogterm_core::album::{self, Photo};
 use frogterm_core::app::{self, Device, Led, Online, Readings, State, Via, Wake};
-use frogterm_core::room_watch::Room;
 use frogterm_core::beep::Tone;
 use frogterm_core::buttons::{Gesture, Press};
 use frogterm_core::calendar::{self, DayEvent, IcsScanner};
@@ -21,6 +20,7 @@ use frogterm_core::date::Date;
 use frogterm_core::framebuf::{FrameBuffer, Ink};
 use frogterm_core::info::Info;
 use frogterm_core::photo_list::{after_refresh, PhotoList};
+use frogterm_core::room_watch::Room;
 use frogterm_core::spend::{self, Account, Login, Spend};
 use frogterm_core::weather::{self, Forecast};
 use frogterm_core::{battery, beep, jpeg, schedule, screen, stock, tz};
@@ -117,6 +117,7 @@ impl Nvs {
     }
 
     fn save(&mut self, s: &State) {
+        crate::ulp::watch(s.shown_room);
         let nvs = &mut self.nvs;
         let _ = nvs.set_i64("target", s.target);
         let _ = nvs.set_u8("attempt", s.attempt);
@@ -286,6 +287,8 @@ fn run_inner() -> Result<std::convert::Infallible> {
         deep_sleep(CRASH_PAUSE_SECS, schedule::arm_button(button_held()));
     }
     let mut wake = wake_cause();
+    // the low-power core stopped (it shares the I2C bus), its pins back to GPIO
+    let room_woke = crate::ulp::on_boot();
     // the pins were RTC IO for the button wake: back to GPIO, else a held
     // button reads as let go (no 10-s hold, no presses while awake)
     crate::sleep::buttons_to_gpio();
@@ -312,6 +315,7 @@ fn run_inner() -> Result<std::convert::Infallible> {
     let nvs_part = EspDefaultNvsPartition::take()?;
     crate::serial::set_nvs(&nvs_part);
     let (mut nvs, mut state, cfg) = Nvs::open(nvs_part.clone())?;
+    crate::ulp::watch(state.shown_room);
     if let Some(c) = &cfg {
         tz::set_zone(c.zone());
     }
@@ -352,6 +356,7 @@ fn run_inner() -> Result<std::convert::Infallible> {
     let switched = nvs.take_settings_via();
     let next = match (gesture, &cfg) {
         _ if switched.is_some() => Next::Settings(switched.unwrap_or(Via::AccessPoint)),
+        (None, Some(_)) if room_woke => Next::Room,
         (Some(Gesture::Hold(p)), c) => match (app::hold_action(p), c) {
             (app::HoldAction::Settings(via), _) => Next::Settings(via),
             (app::HoldAction::ToggleBoxes, None) => Next::Settings(Via::AccessPoint),
@@ -371,7 +376,8 @@ fn run_inner() -> Result<std::convert::Infallible> {
     // woke early: straight back to sleep, before powering anything up. At
     // the end of the panel's rest: LED off and the final beep (ready)
     let charge_at = state.charge_at;
-    if let Some(e) = app::early_wake(wake, rtc_now, &mut state, charging) {
+    let early = if next == Next::Room { None } else { app::early_wake(wake, rtc_now, &mut state, charging) };
+    if let Some(e) = early {
         log::info!("woke early, sleeping {} s more", e.secs);
         if let Some(tones) = e.beep {
             crate::board::play(tones);
@@ -410,15 +416,23 @@ fn run_inner() -> Result<std::convert::Infallible> {
     let secs = match (next, &cfg) {
         (Next::Settings(via), _) => settings_mode(&mut dev, &mut state, via, &gestures),
         (Next::Wake(wake), Some(cfg)) => {
-            let readings = Readings { now: rtc_now, battery_mv, room_c: room.map(|r| r.0), room_rh: room.map(|r| r.1), charging, days_left: None };
+            let readings =
+                Readings { now: rtc_now, battery_mv, room_c: room.map(|r| r.0), room_rh: room.map(|r| r.1), charging, days_left: None };
             with_rules(cfg, |rules| app::run(&mut dev, &mut state, rules, wake, readings))
         }
         // the photo on the panel again, with or without the boxes; nothing else
         (Next::BoxesToggled, Some(cfg)) => {
-            let readings = Readings { now: rtc_now, battery_mv, room_c: room.map(|r| r.0), room_rh: room.map(|r| r.1), charging, days_left: None };
+            let readings =
+                Readings { now: rtc_now, battery_mv, room_c: room.map(|r| r.0), room_rh: room.map(|r| r.1), charging, days_left: None };
             with_rules(cfg, |rules| app::redraw(&mut dev, &mut state, rules, readings))
         }
-        (Next::Wake(_) | Next::BoxesToggled, None) => schedule::when_time_unknown(), // not reached: no settings open settings mode
+        // the low-power core found the room changed
+        (Next::Room, Some(cfg)) => {
+            let readings =
+                Readings { now: rtc_now, battery_mv, room_c: room.map(|r| r.0), room_rh: room.map(|r| r.1), charging, days_left: None };
+            with_rules(cfg, |rules| app::room_wake(&mut dev, &mut state, rules, readings))
+        }
+        (Next::Wake(_) | Next::BoxesToggled | Next::Room, None) => schedule::when_time_unknown(), // not reached: no settings open settings mode
     };
     planned_sleep(secs)
 }
@@ -438,6 +452,8 @@ enum Next {
     Settings(Via),
     /// Left held 10 s: the boxes were turned on or off.
     BoxesToggled,
+    /// Woken by the room watch (`ulp`).
+    Room,
 }
 
 /// `f` with the wake logic's settings from `cfg`.

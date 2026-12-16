@@ -33,3 +33,8 @@ CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y
 # confirm itself (a planned deep sleep) is rolled back at the next restart.
 # The bootloader built with these settings is flashed (Makefile).
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# The room watch: the ULP-RISC-V reads the room sensor while the main core
+# sleeps (src/ulp.rs; its program, ulp/, takes ~2 KB of RTC slow memory)
+CONFIG_ULP_COPROC_ENABLED=y
+CONFIG_ULP_COPROC_TYPE_RISCV=y
+CONFIG_ULP_COPROC_RESERVE_MEM=8192

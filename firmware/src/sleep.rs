@@ -174,6 +174,7 @@ pub fn spawn_gesture_listener() -> Receiver<Gesture> {
 pub fn deep_sleep(secs: u64, arm_buttons: bool) -> ! {
     log::info!("deep sleep for {secs} s (button wake {})", if arm_buttons { "on" } else { "off" });
     crate::board::hold_led_for_sleep();
+    crate::ulp::arm();
     unsafe {
         sys::esp_sleep_enable_timer_wakeup(secs.max(1) * 1_000_000);
         if arm_buttons {

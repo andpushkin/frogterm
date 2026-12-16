@@ -12,6 +12,7 @@ mod serial;
 mod settings;
 mod sleep;
 mod store;
+mod ulp;
 
 use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 
