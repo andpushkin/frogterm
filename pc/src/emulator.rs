@@ -747,7 +747,7 @@ fn fetch_spend(agent: &ureq::Agent, login: &SpendLogin, device_id: &str, today: 
             let last: Vec<String> = s.last.iter().map(|p| format!("{} {}", exact(p.amount), p.merchant)).collect();
             log::info!(
                 "spending {who}: {} cards, to pay {}, without installments {}, latest: {} ({:.1} s)",
-                st.cards,
+                st.cards.len(),
                 exact(s.period),
                 exact(s.without_installments()),
                 last.join(" | "),

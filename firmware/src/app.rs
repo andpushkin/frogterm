@@ -616,7 +616,7 @@ fn fetch_spend(login: &SpendLogin, today: Date) -> Option<Spend> {
                 "spending {} ({}): {} cards, to pay {}, without installments {}, {} latest purchases, in {:.1} s",
                 login.name,
                 login.system.name(),
-                st.cards,
+                st.cards.len(),
                 spend::shekels(s.period),
                 spend::shekels(s.without_installments()),
                 s.last.len(),

@@ -1,14 +1,14 @@
 //! Cal (cal-online.co.il) as a spending system: plain HTTPS + JSON, the
 //! calls Cal's own web app makes (no browser):
 //! 1. user name + password → a session token (no SMS code),
-//! 2. the cards,
-//! 3. per card this month's and next month's billing cycles, and the charges
-//!    not cleared yet.
+//! 2. the cards (and the day each is debited on),
+//! 3. per card this month's and next month's billing cycles (each debit's
+//!    total as Cal gives it, and its charges), and the charges not cleared yet.
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use super::{Charge, Cycle, Http, Login, Purchase, Statement};
+use super::{Card, Charge, Cycle, Http, Login, Purchase, Statement};
 use crate::date::Date;
 
 pub const LOGIN_URL: &str = "https://api-cc.cal-online.co.il/Authentication/api/login/regularLogin";
@@ -30,12 +30,15 @@ pub fn fetch(http: &mut dyn Http, login: &Login, today: Date) -> Result<Statemen
     let auth = format!("CALAuthScheme {token}");
 
     let r = call(http, "cards", CARDS_URL, Some(&auth), &json!({}))?;
-    let cards: Vec<String> = r["result"]["cards"]
+    let (cards, days): (Vec<String>, Vec<Card>) = r["result"]["cards"]
         .as_array()
         .context("cards: no list")?
         .iter()
-        .filter_map(|c| c["cardUniqueId"].as_str().map(str::to_string))
-        .collect();
+        .filter_map(|c| {
+            let day = c["currentDebitDay"].as_u64().and_then(|d| u8::try_from(d).ok()).filter(|d| (1..=31).contains(d));
+            Some((c["cardUniqueId"].as_str()?.to_string(), Card { debit_day: day }))
+        })
+        .unzip();
 
     let next = Date::from_days(Date { day: 1, ..today }.days_since_epoch() + 31);
     let mut cycles = Vec::new();
@@ -53,7 +56,7 @@ pub fn fetch(http: &mut dyn Http, login: &Login, today: Date) -> Result<Statemen
             Vec::new()
         }
     };
-    Ok(Statement { cards: cards.len(), cycles, pending })
+    Ok(Statement { cards: days, cycles, pending })
 }
 
 /// POSTs `body`; the reply must be JSON with `statusCode` 1 (96: nothing to
@@ -113,9 +116,15 @@ pub fn parse_cycles(card: usize, r: &Value) -> Vec<Cycle> {
                     })
                 })
                 .collect();
-            Some(Cycle { card, debit: when(&d["date"])?.0, charges })
+            Some(Cycle { card, debit: when(&d["date"])?.0, total: shekel_total(&d["totalDebits"]), charges })
         })
         .collect()
+}
+
+/// A debit's `totalDebits` (one per currency): the shekels; Cal leaves the
+/// amount out when there is nothing to pay.
+fn shekel_total(totals: &Value) -> i64 {
+    list(totals).iter().find(|t| t["currencySymbol"].as_str() == Some("₪")).map_or(0, |t| agorot(&t["amount"]))
 }
 
 /// Charges not cleared yet (`getClearanceRequests`), shekel ones only (one
@@ -147,10 +156,27 @@ mod tests {
                 "trnTypeCode": code, "curPaymentNum": payment, "numOfPayments": payments })
     }
 
-    fn month(debit: &str, txs: Vec<Value>) -> Value {
+    /// One debit of a month; `total` its ₪ amount as Cal gives it (`None`: left out, as Cal does for 0).
+    fn month_with(debit: &str, total: Option<f64>, txs: Vec<Value>) -> Value {
+        let mut shekels = json!({ "currencySymbol": "₪" });
+        if let Some(t) = total {
+            shekels["amount"] = json!(t);
+        }
         json!({ "statusCode": 1, "result": { "bankAccounts": [ {
-            "debitDates": [ { "date": debit, "transactions": txs } ],
+            "debitDates": [ { "date": debit, "totalDebits": [ { "currencySymbol": "$", "amount": 9.99 }, shekels ], "transactions": txs } ],
             "immidiateDebits": { "debitDays": [] } } ] } })
+    }
+
+    fn month(debit: &str, txs: Vec<Value>) -> Value {
+        month_with(debit, None, txs)
+    }
+
+    #[test]
+    fn a_debits_total_is_cals_shekel_total() {
+        let c = parse_cycles(0, &month_with("2027-01-15T00:00:00", Some(3050.93), vec![]));
+        assert_eq!((c[0].debit, c[0].total), (Date { year: 2027, month: 1, day: 15 }, 305_093));
+        let c = parse_cycles(0, &month_with("2027-01-10T00:00:00", None, vec![tx("2026-12-13T09:16:00", 47.53, 47.53, "5", 0, 0, "x")]));
+        assert_eq!(c[0].total, 0, "no amount: nothing to pay, whatever the charges");
     }
 
     #[test]
@@ -206,15 +232,15 @@ mod tests {
         let mut http = Fake {
             replies: vec![
                 json!({ "statusCode": 1, "result": { "calConnectToken": "TOKEN" } }),
-                json!({ "statusCode": 1, "result": { "cards": [ { "cardUniqueId": "A" } ] } }),
-                month("2026-12-10T00:00:00", vec![tx("2026-11-30T19:25:00", 28.8, 28.8, "5", 0, 0, "Shop")]),
+                json!({ "statusCode": 1, "result": { "cards": [ { "cardUniqueId": "A", "currentDebitDay": 10 } ] } }),
+                month_with("2026-12-10T00:00:00", Some(28.8), vec![tx("2026-11-30T19:25:00", 28.8, 28.8, "5", 0, 0, "Shop")]),
                 month("2027-01-10T00:00:00", vec![]),
                 json!({ "statusCode": 96, "result": null }),
             ],
             asked: Vec::new(),
         };
         let st = fetch(&mut http, &LOGIN, TODAY).unwrap();
-        assert_eq!((st.cards, st.cycles.len(), st.pending.len()), (1, 2, 0));
+        assert_eq!((&st.cards[..], st.cycles.len(), st.pending.len()), (&[Card { debit_day: Some(10) }][..], 2, 0));
         assert_eq!(super::super::summarize(&st, TODAY).period, 2880);
         let urls: Vec<&str> = http.asked.iter().map(|a| a.0.as_str()).collect();
         assert_eq!(urls, [LOGIN_URL, CARDS_URL, CYCLE_URL, CYCLE_URL, PENDING_URL]);
