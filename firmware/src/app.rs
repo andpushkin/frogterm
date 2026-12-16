@@ -404,7 +404,7 @@ fn run_inner() -> Result<std::convert::Infallible> {
         log::error!("awake longer than {} s, giving up", limit.as_secs());
         deep_sleep(30 * 60, schedule::arm_button(button_held()));
     });
-    let battery_mv = board.battery_mv();
+    let battery_mv = board.battery_mv(p.adc1, p.pins.gpio1);
 
     let mut epd = Epd::new(p.spi2, p.pins.gpio7, p.pins.gpio9, p.pins.gpio10, p.pins.gpio11, p.pins.gpio12, p.pins.gpio13)?;
     if cfg!(feature = "bars") {

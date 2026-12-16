@@ -7,8 +7,12 @@ use std::time::Duration;
 
 use anyhow::Result;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
+use esp_idf_svc::hal::adc::attenuation::DB_12;
+use esp_idf_svc::hal::adc::oneshot::config::{AdcChannelConfig, Calibration};
+use esp_idf_svc::hal::adc::oneshot::{AdcChannelDriver, AdcDriver};
+use esp_idf_svc::hal::adc::ADC1;
 use esp_idf_svc::hal::delay::FreeRtos;
-use esp_idf_svc::hal::gpio::{Output, OutputPin, PinDriver};
+use esp_idf_svc::hal::gpio::{Gpio1, Output, OutputPin, PinDriver};
 use esp_idf_svc::sys;
 use esp_idf_svc::wifi::WifiEvent;
 use frogterm_core::app::Led;
@@ -65,10 +69,10 @@ impl<'d> Board<'d> {
     }
 
     /// Battery voltage in mV (average of 8 calibrated readings), `None` on ADC errors.
-    pub fn battery_mv(&mut self) -> Option<u32> {
+    pub fn battery_mv(&mut self, adc1: ADC1<'_>, pin: Gpio1<'_>) -> Option<u32> {
         self.battery_enable.set_high().ok()?;
         FreeRtos::delay_ms(10);
-        let mv = read_adc1_ch0_mv();
+        let mv = read_battery_divider_mv(adc1, pin);
         let _ = self.battery_enable.set_low();
         mv.map(|v| v * 2)
     }
@@ -182,43 +186,14 @@ fn tone_off() {
     }
 }
 
-fn read_adc1_ch0_mv() -> Option<u32> {
-    unsafe {
-        let mut unit: sys::adc_oneshot_unit_handle_t = std::ptr::null_mut();
-        let unit_cfg = sys::adc_oneshot_unit_init_cfg_t { unit_id: sys::adc_unit_t_ADC_UNIT_1, ..Default::default() };
-        if sys::adc_oneshot_new_unit(&unit_cfg, &mut unit) != sys::ESP_OK {
-            return None;
-        }
-        let chan_cfg =
-            sys::adc_oneshot_chan_cfg_t { atten: sys::adc_atten_t_ADC_ATTEN_DB_12, bitwidth: sys::adc_bitwidth_t_ADC_BITWIDTH_DEFAULT };
-        sys::adc_oneshot_config_channel(unit, sys::adc_channel_t_ADC_CHANNEL_0, &chan_cfg);
-        let mut cali: sys::adc_cali_handle_t = std::ptr::null_mut();
-        let cali_cfg = sys::adc_cali_curve_fitting_config_t {
-            unit_id: sys::adc_unit_t_ADC_UNIT_1,
-            chan: sys::adc_channel_t_ADC_CHANNEL_0,
-            atten: sys::adc_atten_t_ADC_ATTEN_DB_12,
-            bitwidth: sys::adc_bitwidth_t_ADC_BITWIDTH_DEFAULT,
-        };
-        let calibrated = sys::adc_cali_create_scheme_curve_fitting(&cali_cfg, &mut cali) == sys::ESP_OK;
-        let mut sum = 0u32;
-        let mut n = 0u32;
-        for _ in 0..8 {
-            let mut raw = 0i32;
-            if sys::adc_oneshot_read(unit, sys::adc_channel_t_ADC_CHANNEL_0, &mut raw) != sys::ESP_OK {
-                continue;
-            }
-            let mut mv = 0i32;
-            if calibrated && sys::adc_cali_raw_to_voltage(cali, raw, &mut mv) == sys::ESP_OK {
-                sum += mv.max(0) as u32;
-            } else {
-                sum += (raw.max(0) as u32) * 3100 / 4095; // rough, uncalibrated
-            }
-            n += 1;
-        }
-        if calibrated {
-            sys::adc_cali_delete_scheme_curve_fitting(cali);
-        }
-        sys::adc_oneshot_del_unit(unit);
-        (n > 0).then(|| sum / n)
-    }
+/// The battery divider's voltage (GPIO1, ADC1 channel 0) in mV: the mean of
+/// 8 readings with ESP-IDF's curve-fitting calibration (from eFuse).
+fn read_battery_divider_mv(adc1: ADC1<'_>, pin: Gpio1<'_>) -> Option<u32> {
+    let config = AdcChannelConfig { attenuation: DB_12, calibration: Calibration::Curve, ..Default::default() };
+    let mut channel = AdcDriver::new(adc1)
+        .and_then(|adc| AdcChannelDriver::new(adc, pin, &config))
+        .inspect_err(|e| log::warn!("battery ADC: {e}"))
+        .ok()?;
+    let readings: Vec<u32> = (0..8).filter_map(|_| channel.read().ok()).map(u32::from).collect();
+    (!readings.is_empty()).then(|| readings.iter().sum::<u32>() / readings.len() as u32)
 }
