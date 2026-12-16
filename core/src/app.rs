@@ -189,6 +189,8 @@ pub struct Readings {
     pub now: Option<i64>,
     pub battery_mv: Option<u32>,
     pub room_c: Option<f32>,
+    /// The room's relative humidity (%).
+    pub room_rh: Option<f32>,
     /// The charger charges the battery (false when full, off power, or
     /// unknown: a board without the I2C charger).
     pub charging: bool,
@@ -961,10 +963,10 @@ pub fn compose(
     let outdoor = info.forecast.as_ref().and_then(|f| f.measured(now));
     let forecast = info.forecast.as_ref().and_then(|f| f.window(now));
     draw_weather_box(&mut fb, forecast, (outdoor, r.room_c), Some(now_hm), backdrop);
-    // unusual humidity or strong wind at the third column (+6 h), in a tab on the box
-    if let Some(ahead) = info.forecast.as_ref().and_then(|f| f.window(now)).and_then(|mut w| w.nth(2)) {
-        draw_weather_tab(&mut fb, ahead);
-    }
+    // in a tab on the box: unusual humidity or strong wind at the third
+    // column (+6 h), and the room's humidity
+    let ahead = info.forecast.as_ref().and_then(|f| f.window(now)).and_then(|mut w| w.nth(2));
+    draw_weather_tab(&mut fb, ahead, r.room_rh);
     draw_events_box(
         &mut fb,
         &EventsInfo { date: &today.day_label(), status, events: agenda.events.as_deref(), tomorrow: agenda.tomorrow, sun },
@@ -1112,7 +1114,7 @@ mod tests {
     }
 
     fn at(now: i64) -> Readings {
-        Readings { now: Some(now), battery_mv: Some(4000), room_c: Some(22.0), charging: false, days_left: None }
+        Readings { now: Some(now), battery_mv: Some(4000), room_c: Some(22.0), room_rh: Some(60.0), charging: false, days_left: None }
     }
 
     fn charging(now: i64) -> Readings {

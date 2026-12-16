@@ -49,6 +49,7 @@ struct Options {
     seed: Option<u64>,
     /// The PC has no sensors: pretend values to preview the header.
     room_c: Option<f32>,
+    room_rh: Option<f32>,
     /// Always shown (the device always has one), full unless `--battery`.
     battery_pct: u8,
     /// Pretend the charger charges (the battery is drawn again every 30 min).
@@ -72,6 +73,7 @@ fn usage() -> ! {
          --opacity N      box opacity 0..100 (overrides overlay_opacity)\n\
          --seed N         fixed random seed (same photos every run)\n\
          --room C         pretend room temperature (the PC has no sensor)\n\
+         --room-rh P      pretend room humidity in %\n\
          --battery P      pretend battery percentage (default: 100)\n\
          --charging       pretend the charger charges (battery drawn again every 30 min)\n\
          --no-rest        refresh at once, without the panel's rest between refreshes\n\
@@ -116,6 +118,7 @@ pub fn main(args: &[String]) -> Result<()> {
         opacity: None,
         seed: None,
         room_c: None,
+        room_rh: None,
         battery_pct: 100,
         charging: false,
         once: None,
@@ -130,6 +133,7 @@ pub fn main(args: &[String]) -> Result<()> {
             "--no-rest" => o.no_rest = true,
             "--opacity" => o.opacity = Some(it.next().and_then(|v| v.parse().ok()).filter(|&v| v <= 100).unwrap_or_else(|| usage())),
             "--room" => o.room_c = Some(it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage())),
+            "--room-rh" => o.room_rh = Some(it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage())),
             "--battery" => o.battery_pct = it.next().and_then(|v| v.parse().ok()).filter(|&v| v <= 100).unwrap_or_else(|| usage()),
             "--charging" => o.charging = true,
             "--seed" => o.seed = Some(it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage())),
@@ -261,6 +265,7 @@ struct Emulated {
     opacity: Option<u8>,
     panel_rest: bool,
     room_c: Option<f32>,
+    room_rh: Option<f32>,
     battery_mv: Option<u32>,
     charging: bool,
     ui: Arc<window::Shared>,
@@ -279,6 +284,7 @@ impl Emulated {
             opacity: o.opacity,
             panel_rest: !o.no_rest,
             room_c: o.room_c,
+            room_rh: o.room_rh,
             battery_mv: Some(battery_mv_for(o.battery_pct)),
             charging: o.charging,
             cfg,
@@ -357,8 +363,14 @@ impl Emulated {
             by_cable: false,
             spend_people: &people,
         };
-        let readings =
-            Readings { now: self.clock(), battery_mv: self.battery_mv, room_c: self.room_c, charging: self.charging, days_left: None };
+        let readings = Readings {
+            now: self.clock(),
+            battery_mv: self.battery_mv,
+            room_c: self.room_c,
+            room_rh: self.room_rh,
+            charging: self.charging,
+            days_left: None,
+        };
         f(self, &rules, readings)
     }
 

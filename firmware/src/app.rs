@@ -401,12 +401,12 @@ fn run_inner() -> Result<std::convert::Infallible> {
     let secs = match (next, &cfg) {
         (Next::Settings(via), _) => settings_mode(&mut dev, &mut state, via, &gestures),
         (Next::Wake(wake), Some(cfg)) => {
-            let readings = Readings { now: rtc_now, battery_mv, room_c: room.map(|r| r.0), charging, days_left: None };
+            let readings = Readings { now: rtc_now, battery_mv, room_c: room.map(|r| r.0), room_rh: room.map(|r| r.1), charging, days_left: None };
             with_rules(cfg, |rules| app::run(&mut dev, &mut state, rules, wake, readings))
         }
         // the photo on the panel again, with or without the boxes; nothing else
         (Next::BoxesToggled, Some(cfg)) => {
-            let readings = Readings { now: rtc_now, battery_mv, room_c: room.map(|r| r.0), charging, days_left: None };
+            let readings = Readings { now: rtc_now, battery_mv, room_c: room.map(|r| r.0), room_rh: room.map(|r| r.1), charging, days_left: None };
             with_rules(cfg, |rules| app::redraw(&mut dev, &mut state, rules, readings))
         }
         (Next::Wake(_) | Next::BoxesToggled, None) => schedule::when_time_unknown(), // not reached: no settings open settings mode
