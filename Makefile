@@ -26,8 +26,11 @@ FEATURES     ?=
 FT_VERSION   ?= $(shell git rev-list --count origin/main 2>/dev/null || echo dev)
 ELF          := build/target/xtensa-esp32s3-espidf/release/frogterm
 # The bootloader ESP-IDF builds with sdkconfig.defaults (rollback of a failed
-# update on), not espflash's own; the newest one of the builds
-BOOTLOADER    = $$(ls -t build/target/xtensa-esp32s3-espidf/release/build/esp-idf-sys-*/out/build/bootloader/bootloader.bin | head -1)
+# update on), not espflash's own; the newest one of the builds. Cargo keeps
+# build-script output in build/esp-idf-sys/<hash>/out (Rust 1.100), older
+# cargo in build/esp-idf-sys-<hash>/out: either.
+BOOTLOADER    = $$(ls -t build/target/xtensa-esp32s3-espidf/release/build/esp-idf-sys/*/out/build/bootloader/bootloader.bin \
+	build/target/xtensa-esp32s3-espidf/release/build/esp-idf-sys-*/out/build/bootloader/bootloader.bin 2>/dev/null | head -1)
 # The app goes to factory; otadata is erased, so the firmware just flashed runs
 IMAGE_ARGS   := --chip esp32s3 --flash-size 32mb --partition-table firmware/partitions.csv --target-app-partition factory
 USBIPD       ?= $(shell command -v usbipd.exe 2>/dev/null || echo "/mnt/c/Program Files/usbipd-win/usbipd.exe")
@@ -43,7 +46,7 @@ all: firmware
 # table + app for a first install at 0x0 (erases the settings).
 firmware: image
 	$(DOCKER) sh -c 'cd firmware && FT_VERSION="$(FT_VERSION)" cargo build --release $(if $(FEATURES),--features "$(FEATURES)")'
-	$(DOCKER) sh -c 'bl=$(BOOTLOADER) && espflash save-image $(IMAGE_ARGS) --bootloader "$$bl" $(ELF) build/frogterm.bin \
+	$(DOCKER) sh -c 'bl=$(BOOTLOADER); [ -n "$$bl" ] || { echo "no bootloader.bin from esp-idf-sys in build/target" >&2; exit 2; }; espflash save-image $(IMAGE_ARGS) --bootloader "$$bl" $(ELF) build/frogterm.bin \
 		&& espflash save-image $(IMAGE_ARGS) --bootloader "$$bl" --merge --skip-padding $(ELF) build/frogterm-full.bin'
 	@ls -l build/frogterm.bin build/frogterm-full.bin
 
