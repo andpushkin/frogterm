@@ -136,7 +136,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the notes list the commits since the last release
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: frogterm-firmware
           path: build
@@ -179,17 +179,17 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url || steps.deploy-again.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: frogterm-firmware
           path: build
       - name: Build the site
         run: site/build.sh "${{ needs.firmware.outputs.version }}" "$GITHUB_REPOSITORY" _site
-      - uses: actions/upload-pages-artifact@v4
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: _site
       - id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
         continue-on-error: true
       # GitHub sometimes cannot find the upload right after it (twice on
       # 2026-11-28; a re-run worked): wait and deploy once more
@@ -198,4 +198,4 @@ jobs:
         run: sleep 30
       - id: deploy-again
         if: steps.deploy.outcome == 'failure'
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
