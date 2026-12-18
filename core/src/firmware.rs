@@ -14,7 +14,7 @@ pub const MAX_IMAGE: usize = 0x30_0000;
 pub const VERSION_PREFIX: &[u8] = b"<frogterm-version:";
 /// Where CI publishes each release (GitHub Pages): `version.txt` (the
 /// release number) and `firmware.bin`.
-pub const UPDATE_SITE: &str = "https://andrewpushkin.github.io/frogterm/";
+pub const UPDATE_SITE: &str = "https://andpushkin.github.io/frogterm/";
 
 /// Should a firmware of version `running` install the published `latest`?
 /// Only a numbered firmware updates itself, and only to a higher number;

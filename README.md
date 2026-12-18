@@ -1,15 +1,15 @@
 # frogterm
 
-[![CI](https://github.com/andrewpushkin/frogterm/actions/workflows/ci.yml/badge.svg)](https://github.com/andrewpushkin/frogterm/actions/workflows/ci.yml)
+[![CI](https://github.com/andpushkin/frogterm/actions/workflows/ci.yml/badge.svg)](https://github.com/andpushkin/frogterm/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-1.100-orange?logo=rust)
 ![ESP32-S3](https://img.shields.io/badge/ESP32--S3-ESP--IDF%205.5-red?logo=espressif)
 ![E-paper](https://img.shields.io/badge/e--paper-Spectra%206%20color-green)
-[![Release](https://img.shields.io/github/v/release/andrewpushkin/frogterm?label=release)](https://github.com/andrewpushkin/frogterm/releases/latest)
+[![Release](https://img.shields.io/github/v/release/andpushkin/frogterm?label=release)](https://github.com/andpushkin/frogterm/releases/latest)
 
-**Install it from the browser:** [andrewpushkin.github.io/frogterm](https://andrewpushkin.github.io/frogterm/)
+**Install it from the browser:** [andpushkin.github.io/frogterm](https://andpushkin.github.io/frogterm/)
 (Chrome or Edge, USB cable), or download `firmware.bin` from the
-[latest release](https://github.com/andrewpushkin/frogterm/releases/latest).
+[latest release](https://github.com/andpushkin/frogterm/releases/latest).
 
 Firmware for a Seeed **reTerminal E1002** (ESP32-S3, 7.3" six-colour E Ink
 Spectra 6 panel) that turns it into a family photo frame:
@@ -180,7 +180,7 @@ upload it on the device's settings page, see "Firmware update"; the device
 keeps its settings) and `firmware-full.bin` (a first install at `0x0`:
 bootloader, partition table and app; it erases the settings). Neither
 contains anyone's settings: a new device starts in settings mode. The same
-push deploys the [GitHub Pages site](https://andrewpushkin.github.io/frogterm/)
+push deploys the [GitHub Pages site](https://andpushkin.github.io/frogterm/)
 (`site/`) with a browser installer for that release.
 
 By hand with espflash (`erase-region` clears the record of an update
@@ -234,7 +234,7 @@ commits. So a local `make flash` of the pushed `main` is "frogterm 98" when
 release 98 is the newest (`FT_VERSION=` overrides it).
 
 To see an automatic update: `make flash` (version 98, the newest release),
-push one more commit to `main`, wait for its release (`curl https://andrewpushkin.github.io/frogterm/version.txt`), then
+push one more commit to `main`, wait for its release (`curl https://andpushkin.github.io/frogterm/version.txt`), then
 `make press BUTTON=green`: the log shows "release 99 is out … installing",
 the restart and "frogterm 99 woke by PowerOn".
 
@@ -285,7 +285,7 @@ counter: "Updated 28.11.2026 19:50 · version 112. This message will be hidden
 after 12h". The settings screen shows the running version too.
 
 In settings mode the page also has a **Firmware** box: it shows the running
-version; choose `firmware.bin` of a [release](https://github.com/andrewpushkin/frogterm/releases)
+version; choose `firmware.bin` of a [release](https://github.com/andpushkin/frogterm/releases)
 (download it before joining `frogterm-setup`, which has no internet) and
 press **Install**. The device checks the file while it arrives (a whole
 ESP32-S3 frogterm firmware, not `firmware-full.bin`, and its checksum: the
@@ -296,7 +296,7 @@ stay. If the new firmware crashes or hangs before its first normal sleep,
 the device goes back to the previous one by itself at the next restart.
 
 **Automatic updates** (`auto_update`, on by default; a checkbox on the page):
-every sync also reads the release number on the [project site](https://andrewpushkin.github.io/frogterm/version.txt)
+every sync also reads the release number on the [project site](https://andpushkin.github.io/frogterm/version.txt)
 (one small request) and, when a newer release is out, downloads its
 `firmware.bin` and installs it the same way, then restarts with it at once;
 the new firmware does that sync itself (a full one). A release that was
