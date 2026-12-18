@@ -160,9 +160,10 @@ pub fn summarize(st: &Statement, today: Date) -> Spend {
 }
 
 /// One HTTPS POST of a JSON body (`Content-Type: application/json`) with
-/// these extra `headers`. Returns the response body.
+/// these extra `headers`. Returns the HTTP status and the response body,
+/// also of an error status (it may say why); fails only when no answer came.
 pub trait Http {
-    fn post_json(&mut self, url: &str, headers: &[(&str, &str)], body: &str) -> Result<Vec<u8>>;
+    fn post_json(&mut self, url: &str, headers: &[(&str, &str)], body: &str) -> Result<(u16, Vec<u8>)>;
 }
 
 /// A login of one system.

@@ -173,19 +173,17 @@ pub fn get(url: &str, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<Respo
     request(Method::Get, url, None, sink)
 }
 
-/// POST of a JSON body with extra `headers`, the answer in memory; fails on
-/// non-2xx. Safe to call from several threads at once, like `get`.
-pub fn post_json(url: &str, headers: &[(&str, &str)], body: &str) -> Result<Vec<u8>> {
+/// POST of a JSON body with extra `headers`: the HTTP status and the answer
+/// in memory (also of an error status: it may say why). Safe to call from
+/// several threads at once, like `get`.
+pub fn post_json(url: &str, headers: &[(&str, &str)], body: &str) -> Result<(u16, Vec<u8>)> {
     let mut out = Vec::new();
     let body = Body { text: body, content_type: "application/json", headers };
     let r = request(Method::Post, url, Some(body), &mut |c| {
         out.extend_from_slice(c);
         Ok(())
     })?;
-    if !(200..300).contains(&r.status) {
-        bail!(HttpStatus(r.status));
-    }
-    Ok(out)
+    Ok((r.status, out))
 }
 
 const FORM: &str = "application/x-www-form-urlencoded;charset=UTF-8";

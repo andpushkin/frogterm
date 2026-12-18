@@ -662,11 +662,11 @@ fn fetch_spend(login: &SpendLogin, today: Date) -> Option<Spend> {
 struct JsonHttp;
 
 impl spend::Http for JsonHttp {
-    fn post_json(&mut self, url: &str, headers: &[(&str, &str)], body: &str) -> Result<Vec<u8>> {
-        let reply = net::post_json(url, headers, body)?;
+    fn post_json(&mut self, url: &str, headers: &[(&str, &str)], body: &str) -> Result<(u16, Vec<u8>)> {
+        let (status, reply) = net::post_json(url, headers, body)?;
         let path = url.split('/').skip(3).collect::<Vec<_>>().join("/");
         log_heap(&format!("{path}: {} KB", reply.len() / 1024));
-        Ok(reply)
+        Ok((status, reply))
     }
 }
 

@@ -33,14 +33,20 @@ pub fn get_text(agent: &ureq::Agent, url: &str) -> Result<String> {
 pub struct JsonHttp<'a>(pub &'a ureq::Agent);
 
 impl spend::Http for JsonHttp<'_> {
-    fn post_json(&mut self, url: &str, headers: &[(&str, &str)], body: &str) -> Result<Vec<u8>> {
+    fn post_json(&mut self, url: &str, headers: &[(&str, &str)], body: &str) -> Result<(u16, Vec<u8>)> {
         let mut req = self.0.post(url).set("Content-Type", "application/json");
         for (name, value) in headers {
             req = req.set(name, value);
         }
+        // an error status still has its answer (it may say why)
+        let r = match req.send_string(body) {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => return Err(http_err(e)),
+        };
+        let status = r.status();
         let mut out = Vec::new();
-        req.send_string(body).map_err(http_err)?.into_reader().read_to_end(&mut out)?;
-        Ok(out)
+        r.into_reader().read_to_end(&mut out)?;
+        Ok((status, out))
     }
 }
 

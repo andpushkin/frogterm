@@ -25,7 +25,7 @@ const INSTALLMENTS: &str = "8";
 /// charges not cleared yet.
 pub fn fetch(http: &mut dyn Http, login: &Login, today: Date) -> Result<Statement> {
     let body = json!({ "username": login.user, "password": login.password, "uuid": login.device_id, "newPassword": null });
-    let r = call(http, "login", LOGIN_URL, None, &body).context("wrong user name or password?")?;
+    let r = call(http, "login", LOGIN_URL, None, &body)?;
     let token = r["result"]["calConnectToken"].as_str().filter(|t| !t.is_empty()).context("login: no session token")?;
     let auth = format!("CALAuthScheme {token}");
 
@@ -59,18 +59,26 @@ pub fn fetch(http: &mut dyn Http, login: &Login, today: Date) -> Result<Statemen
     Ok(Statement { cards: days, cycles, pending })
 }
 
-/// POSTs `body`; the reply must be JSON with `statusCode` 1 (96: nothing to
-/// show, also fine). Errors never include the body (it holds the password).
+/// POSTs `body`; the reply must be HTTP 2xx and JSON with `statusCode` 1
+/// (96: nothing to show, also fine). An error says what Cal said (its
+/// message, e.g. "try again later"), never the body sent (it holds the
+/// password).
 fn call(http: &mut dyn Http, what: &str, url: &str, auth: Option<&str>, body: &Value) -> Result<Value> {
     let mut headers = vec![("X-Site-Id", SITE_ID), ("Origin", ORIGIN)];
     if let Some(auth) = auth {
         headers.push(("Authorization", auth));
     }
-    let reply = http.post_json(url, &headers, &body.to_string()).with_context(|| format!("{what}: request failed"))?;
-    let v: Value = serde_json::from_slice(&reply).with_context(|| format!("{what}: not JSON"))?;
+    let (status, reply) = http.post_json(url, &headers, &body.to_string()).with_context(|| format!("{what}: request failed"))?;
+    let v: Option<Value> = serde_json::from_slice(&reply).ok();
+    let said = v.as_ref().map_or("", |v| v["title"].as_str().or(v["statusDescription"].as_str()).unwrap_or(""));
+    let said: String = said.chars().take(200).collect();
+    if !(200..300).contains(&status) {
+        bail!("{what}: HTTP {status} {said}");
+    }
+    let v = v.with_context(|| format!("{what}: not JSON"))?;
     match v["statusCode"].as_i64() {
         Some(1 | 96) => Ok(v),
-        code => bail!("{what}: status {code:?} {}", v["title"].as_str().or(v["statusDescription"].as_str()).unwrap_or("")),
+        code => bail!("{what}: status {code:?} {said}"),
     }
 }
 
@@ -211,17 +219,25 @@ mod tests {
     /// One call: URL, headers, body.
     type Asked = (String, Vec<(String, String)>, Value);
 
-    /// Replies in call order; records what was asked.
+    /// Replies in call order (HTTP 200 unless `status` says otherwise);
+    /// records what was asked.
     struct Fake {
         replies: Vec<Value>,
         asked: Vec<Asked>,
+        status: u16,
+    }
+
+    impl Fake {
+        fn new(replies: Vec<Value>) -> Fake {
+            Fake { replies, asked: Vec::new(), status: 200 }
+        }
     }
 
     impl Http for Fake {
-        fn post_json(&mut self, url: &str, headers: &[(&str, &str)], body: &str) -> Result<Vec<u8>> {
+        fn post_json(&mut self, url: &str, headers: &[(&str, &str)], body: &str) -> Result<(u16, Vec<u8>)> {
             let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
             self.asked.push((url.to_string(), headers, serde_json::from_str(body).unwrap()));
-            Ok(self.replies.remove(0).to_string().into_bytes())
+            Ok((self.status, self.replies.remove(0).to_string().into_bytes()))
         }
     }
 
@@ -229,16 +245,13 @@ mod tests {
 
     #[test]
     fn fetch_logs_in_and_reads_both_months_of_every_card() {
-        let mut http = Fake {
-            replies: vec![
-                json!({ "statusCode": 1, "result": { "calConnectToken": "TOKEN" } }),
-                json!({ "statusCode": 1, "result": { "cards": [ { "cardUniqueId": "A", "currentDebitDay": 10 } ] } }),
-                month_with("2026-12-10T00:00:00", Some(28.8), vec![tx("2026-11-30T19:25:00", 28.8, 28.8, "5", 0, 0, "Shop")]),
-                month("2027-01-10T00:00:00", vec![]),
-                json!({ "statusCode": 96, "result": null }),
-            ],
-            asked: Vec::new(),
-        };
+        let mut http = Fake::new(vec![
+            json!({ "statusCode": 1, "result": { "calConnectToken": "TOKEN" } }),
+            json!({ "statusCode": 1, "result": { "cards": [ { "cardUniqueId": "A", "currentDebitDay": 10 } ] } }),
+            month_with("2026-12-10T00:00:00", Some(28.8), vec![tx("2026-11-30T19:25:00", 28.8, 28.8, "5", 0, 0, "Shop")]),
+            month("2027-01-10T00:00:00", vec![]),
+            json!({ "statusCode": 96, "result": null }),
+        ]);
         let st = fetch(&mut http, &LOGIN, TODAY).unwrap();
         assert_eq!((&st.cards[..], st.cycles.len(), st.pending.len()), (&[Card { debit_day: Some(10) }][..], 2, 0));
         assert_eq!(super::super::summarize(&st, TODAY).period, 2880);
@@ -255,8 +268,25 @@ mod tests {
 
     #[test]
     fn a_failed_login_never_shows_the_password() {
-        let mut http = Fake { replies: vec![json!({ "statusCode": 2, "title": "bad" })], asked: Vec::new() };
+        let mut http = Fake::new(vec![json!({ "statusCode": 2, "title": "bad" })]);
         let e = format!("{:#}", fetch(&mut http, &LOGIN, TODAY).unwrap_err());
         assert!(e.contains("login") && !e.contains("secret"), "{e}");
+    }
+
+    #[test]
+    fn an_http_error_says_what_cal_said() {
+        let said = "לא ניתן להשלים כרגע את הפעולה";
+        let mut http = Fake::new(vec![json!({ "result": null, "statusDescription": said, "statusCode": -1 })]);
+        http.status = 500;
+        let e = format!("{:#}", fetch(&mut http, &LOGIN, TODAY).unwrap_err());
+        assert!(e.contains("login") && e.contains("HTTP 500") && e.contains(said) && !e.contains("password?"), "{e}");
+    }
+
+    #[test]
+    fn an_http_error_without_json_says_the_status() {
+        let mut http = Fake::new(vec![json!("<html>")]);
+        http.status = 503;
+        let e = format!("{:#}", fetch(&mut http, &LOGIN, TODAY).unwrap_err());
+        assert!(e.contains("login: HTTP 503"), "{e}");
     }
 }
