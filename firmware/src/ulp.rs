@@ -1,6 +1,6 @@
 //! The room watch on the low-power core (ULP-RISC-V, program `ulp/`, built
 //! by build.rs): while the main core sleeps it reads the room sensor every
-//! 30 min and wakes the device when the room differs from what the screen
+//! 20 min and wakes the device when the room differs from what the screen
 //! shows (`frogterm_core::room_watch`).
 
 use std::sync::atomic::{AtomicBool, Ordering};

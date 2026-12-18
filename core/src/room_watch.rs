@@ -1,5 +1,5 @@
 //! The room watch: while the main core sleeps the low-power core (ULP) reads
-//! the room sensor every 30 min and wakes the main core when the room
+//! the room sensor every 20 min and wakes the main core when the room
 //! differs from what the screen shows (`changed`).
 //!
 //! The ULP program (`ulp/`) compiles this file too: it uses nothing outside
@@ -20,16 +20,16 @@ pub struct Room {
 /// red (damp), below it bold yellow (dry).
 pub const NORMAL_RH_PCT: RangeInclusive<u8> = 60..=80;
 
-/// The temperature differs by more than this (2 °C, owner): redrawn.
-pub const MAX_CENTI_C: i32 = 200;
+/// The temperature differs by more than this (1.1 °C, owner): redrawn.
+pub const MAX_CENTI_C: i32 = 110;
 /// The humidity differs by this many points or more: redrawn.
 pub const MAX_RH_PCT: u8 = 5;
 
 /// The ULP's timer period (its most is ~2 min) and the runs between reads:
-/// a read every 30 min. The first run after the timer starts (at once) never
+/// a read every 20 min (owner). The first run after the timer starts (at once) never
 /// reads, so it never wakes the main core while that is going to sleep.
 pub const PERIOD_SECS: u32 = 120;
-pub const READ_EVERY_RUNS: u32 = 15;
+pub const READ_EVERY_RUNS: u32 = 10;
 
 /// The ULP's runs in a day: it keeps the time of day (`Shared::day_tick`)
 /// by counting them.
@@ -74,7 +74,7 @@ pub fn band(rh_pct: u8) -> i8 {
 }
 
 /// The room `now` differs from the `shown` one enough to draw it again:
-/// the temperature by more than 2 °C, the humidity in another colour or by
+/// the temperature by more than 1.1 °C, the humidity in another colour or by
 /// 5 points or more.
 pub fn changed(shown: Room, now: Room) -> bool {
     (now.centi_c - shown.centi_c).abs() > MAX_CENTI_C
@@ -152,12 +152,17 @@ mod tests {
     }
 
     #[test]
-    fn temperature_more_than_2_degrees_apart() {
+    fn temperature_more_than_1_1_degrees_apart() {
         let shown = room(20.0, 70);
-        assert!(!changed(shown, room(22.0, 70)), "2.00 is not more than 2");
-        assert!(!changed(shown, room(18.0, 70)));
-        assert!(changed(shown, room(22.01, 70)));
-        assert!(changed(shown, room(17.99, 70)));
+        assert!(!changed(shown, room(21.1, 70)), "1.10 is not more than 1.1");
+        assert!(!changed(shown, room(18.9, 70)));
+        assert!(changed(shown, room(21.11, 70)));
+        assert!(changed(shown, room(18.89, 70)));
+    }
+
+    #[test]
+    fn read_every_20_minutes() {
+        assert_eq!(PERIOD_SECS * READ_EVERY_RUNS, 20 * 60);
     }
 
     #[test]
