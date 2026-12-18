@@ -13,8 +13,8 @@ use crate::dither::{dither_area, veil_inks};
 use crate::framebuf::FrameBuffer;
 use crate::info::Info;
 use crate::layout::{
-    draw_battery, draw_events_box, draw_photo_counter, draw_photo_date, draw_weather_box, draw_weather_tab, events_rect, weather_rect,
-    Backdrop, EventsInfo,
+    draw_battery, draw_error_badge, draw_events_box, draw_photo_counter, draw_photo_date, draw_weather_box, draw_weather_tab, events_rect,
+    weather_rect, weather_top_rect, Backdrop, EventsInfo,
 };
 use crate::room_watch::{self, Room};
 use crate::schedule::{self, UpdatePlan, WakePlan};
@@ -54,9 +54,9 @@ pub struct State {
     pub last_refresh: Option<i64>,
     /// Stored photo slot on the screen now (for next/previous browsing).
     pub current: u8,
-    /// The last sync failed, completely or in part: the screen shows a
-    /// crossed-out Wi-Fi icon until a sync gets everything.
-    pub sync_failed: bool,
+    /// What the last sync could not get: shown on the screen until a sync
+    /// gets it.
+    pub failed: Failed,
     /// The final beep, played when the device is ready again (the panel's
     /// rest is over): `Some(true)` success, `Some(false)` error.
     pub ready_beep: Option<bool>,
@@ -84,6 +84,48 @@ pub struct State {
     /// The room values on the panel (`None`: none shown): the low-power
     /// core wakes the device when the room differs (`room_watch`).
     pub shown_room: Option<Room>,
+}
+
+/// What the last sync could not get, each shown where it goes: no Wi-Fi
+/// (no connection, or the Wi-Fi session failed as a whole) a crossed-out
+/// Wi-Fi icon by the photo counter, too few new photos the counter in red,
+/// the weather, the calendars (one of them is enough) or a person's
+/// spending a red "!" on its box (which keeps what was fetched before).
+/// Kept as one byte (NVS `sync_failed`: 1, no Wi-Fi, as before).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Failed(pub u8);
+
+impl Failed {
+    pub const WIFI: Failed = Failed(1);
+    pub const WEATHER: Failed = Failed(2);
+    pub const CALENDAR: Failed = Failed(4);
+    pub const PHOTOS: Failed = Failed(8);
+
+    /// The spending of person `i` (of `Config::spend_people`; the first 4).
+    pub fn spend(i: usize) -> Failed {
+        Failed(if i < 4 { 16 << i } else { 0 })
+    }
+
+    pub fn has(self, f: Failed) -> bool {
+        self.0 & f.0 == f.0 && f.0 != 0
+    }
+
+    pub fn any(self) -> bool {
+        self.0 != 0
+    }
+}
+
+impl std::ops::BitOr for Failed {
+    type Output = Failed;
+    fn bitor(self, f: Failed) -> Failed {
+        Failed(self.0 | f.0)
+    }
+}
+
+impl std::ops::BitOrAssign for Failed {
+    fn bitor_assign(&mut self, f: Failed) {
+        self.0 |= f.0;
+    }
 }
 
 /// On the charger the battery on the screen is brought up to date this often.
@@ -563,7 +605,7 @@ fn redraw_photo(dev: &mut impl Device, state: &mut State, cfg: &Config, r: Readi
                 now,
                 r,
                 (state.current + 1, state.stock_count),
-                state.sync_failed,
+                state.failed,
                 update_notice(state, now).as_deref(),
             );
             match dev.show(fb) {
@@ -631,7 +673,7 @@ fn run_lit(dev: &mut impl Device, state: &mut State, cfg: &Config, wake: Wake, r
             // saved first: a brown-out half way does not try again and again
             state.low_battery_shown = true;
             dev.save_state(state);
-            show_current(dev, state, cfg, any_now, r, state.sync_failed);
+            show_current(dev, state, cfg, any_now, r);
         }
         return (sleep_until_next(dev, state, any_now, cfg.update_times), any_now, Outcome::Failed);
     }
@@ -712,8 +754,7 @@ fn run_lit(dev: &mut impl Device, state: &mut State, cfg: &Config, wake: Wake, r
         }
         Err(e) => {
             log::error!("update failed: {e:#}");
-            state.sync_failed = true;
-            show_current(dev, state, cfg, any_now.or_else(|| dev.clock()), r, true);
+            show_current(dev, state, cfg, any_now.or_else(|| dev.clock()), r);
             state.attempt = state.attempt.saturating_add(1);
             let retry = schedule::after_failure(any_now, state.attempt, cfg.update_times);
             if schedule::retry_after_failure(state.attempt).is_none() {
@@ -742,7 +783,7 @@ fn browse(
     let photo = dev.load_screen(slot).ok_or_else(|| anyhow!("stored photo {slot} unreadable"))?;
     log::info!("{dir:?}: stored photo {} of {}", slot + 1, state.stock_count);
     let info = stored_info.unwrap_or(Info::empty(tz::to_local(now).0));
-    let fb = compose(cfg, photo, &info, now, r, (slot + 1, state.stock_count), state.sync_failed, update_notice(state, now).as_deref());
+    let fb = compose(cfg, photo, &info, now, r, (slot + 1, state.stock_count), state.failed, update_notice(state, now).as_deref());
     dev.show(fb)?;
     state.current = slot;
     state.seen = stock::mark(state.seen, slot);
@@ -752,14 +793,14 @@ fn browse(
 }
 
 /// The photo already on the panel again, with the stored weather and events
-/// (or the battery warning): after a failed update with the crossed-out
-/// Wi-Fi icon (`sync_failed`), so the failure is visible. Nothing is drawn
-/// if there is no stored photo or no time.
-fn show_current(dev: &mut impl Device, state: &mut State, cfg: &Config, now: Option<i64>, r: Readings, sync_failed: bool) {
+/// (or the battery warning): after a failed update with what failed
+/// (`State::failed`, e.g. the crossed-out Wi-Fi icon), so the failure is
+/// visible. Nothing is drawn if there is no stored photo or no time.
+fn show_current(dev: &mut impl Device, state: &mut State, cfg: &Config, now: Option<i64>, r: Readings) {
     let Some(now) = now else { return };
     let Some(photo) = dev.load_screen(state.current) else { return };
     let info = dev.load_info().unwrap_or(Info::empty(tz::to_local(now).0));
-    let fb = compose(cfg, photo, &info, now, r, (state.current + 1, state.stock_count), sync_failed, update_notice(state, now).as_deref());
+    let fb = compose(cfg, photo, &info, now, r, (state.current + 1, state.stock_count), state.failed, update_notice(state, now).as_deref());
     match dev.show(fb) {
         Ok(()) => {
             state.last_refresh = Some(now);
@@ -798,24 +839,41 @@ fn update(
                 Vec::new()
             };
             let stored_accounts = stored_info.as_ref().map(|i| i.accounts.clone()).unwrap_or_default();
-            let o = dev.go_online(r.now, slots.len() as u8)?;
-            let mut missing = o.missing;
+            let o = match dev.go_online(r.now, slots.len() as u8) {
+                Ok(o) => o,
+                Err(e) => {
+                    // what failed before is still not fetched
+                    state.failed |= Failed::WIFI;
+                    return Err(e);
+                }
+            };
+            let mut missing = o.missing.clone();
+            let mut failed = Failed::default();
             if o.forecast.is_none() {
                 missing.push("weather");
+                failed |= Failed::WEATHER;
+            }
+            if o.events.is_none() || !o.missing.is_empty() {
+                failed |= Failed::CALENDAR;
             }
             if o.events.is_none() {
                 missing.push("calendars");
             }
             if o.batch.len() < slots.len() {
                 missing.push("photos");
+                failed |= Failed::PHOTOS;
             }
-            if o.accounts.iter().any(|a| a.spend.is_none()) {
+            for a in o.accounts.iter().filter(|a| a.spend.is_none()) {
                 missing.push("spending");
+                if let Some(i) = cfg.spend_people.iter().position(|p| *p == a.name) {
+                    failed |= Failed::spend(i);
+                }
             }
+            missing.dedup();
             if !missing.is_empty() {
                 log::warn!("sync incomplete, missing: {}", missing.join(", "));
             }
-            state.sync_failed = !missing.is_empty();
+            state.failed = failed;
             let mut info = fresh_info(o.now, o.forecast, o.events, stored_info);
             // a person whose fetch failed keeps the spending fetched last
             info.accounts = o
@@ -838,7 +896,7 @@ fn update(
     let (slot, photo) = photo.ok_or_else(|| anyhow!("no photo to show"))?;
     log::info!("showing stored photo {} of {}", slot + 1, state.stock_count);
 
-    let fb = compose(cfg, photo, &info, now, r, (slot + 1, state.stock_count), state.sync_failed, update_notice(state, now).as_deref());
+    let fb = compose(cfg, photo, &info, now, r, (slot + 1, state.stock_count), state.failed, update_notice(state, now).as_deref());
     dev.show(fb)?;
     state.current = slot;
     state.seen = stock::mark(state.seen, slot);
@@ -958,8 +1016,8 @@ pub fn place_photo(fb: &mut FrameBuffer, area: &Rectangle, rgb: Vec<u8>, taken: 
 }
 
 /// Draws the events and weather boxes and the photo counter (`n` of `total`
-/// stored photos) over a stored photo screen; `sync_failed` adds the
-/// crossed-out Wi-Fi icon.
+/// stored photos) over a stored photo screen, and what `failed` (see
+/// `Failed`).
 #[allow(clippy::too_many_arguments)]
 pub fn compose(
     cfg: &Config,
@@ -968,14 +1026,14 @@ pub fn compose(
     now: i64,
     r: Readings,
     (n, total): (u8, u8),
-    sync_failed: bool,
+    failed: Failed,
     update: Option<&str>,
 ) -> FrameBuffer {
     let (today, secs) = tz::to_local(now);
     let now_hm = ((secs / 3600) as u8, (secs % 3600 / 60) as u8);
     // sunrise/sunset when the weather is known (the place name when not)
     let sun = info.forecast.as_ref().and_then(|f| f.sun_on(today)).map(|s| (s.rise, s.set));
-    draw_photo_counter(&mut fb, n, total, sync_failed);
+    draw_photo_counter(&mut fb, n, total, failed.has(Failed::WIFI), failed.has(Failed::PHOTOS));
     if let Some(mv) = r.battery_mv {
         draw_battery(&mut fb, battery::shown_percent(mv, r.charging), r.days_left);
     }
@@ -1015,9 +1073,19 @@ pub fn compose(
         &EventsInfo { date: &today.day_label(), status, events: agenda.events.as_deref(), tomorrow: agenda.tomorrow, sun },
         backdrop,
     );
-    for (name, r) in cfg.spend_people.iter().zip(spend_rects(cfg)) {
+    for (i, (name, r)) in cfg.spend_people.iter().zip(spend_rects(cfg)).enumerate() {
         let spend = info.accounts.iter().find(|a| a.name == *name).and_then(|a| a.spend.as_ref());
         crate::layout::draw_spend_box(&mut fb, &r, name, spend, backdrop);
+        if failed.has(Failed::spend(i)) {
+            draw_error_badge(&mut fb, &r);
+        }
+    }
+    // the badges last: on the box edges, over the neighbours' outlines
+    if failed.has(Failed::CALENDAR) {
+        draw_error_badge(&mut fb, &events_rect());
+    }
+    if failed.has(Failed::WEATHER) {
+        draw_error_badge(&mut fb, &weather_top_rect(ahead, r.room_c.zip(r.room_rh)));
     }
     fb
 }
@@ -1127,11 +1195,35 @@ mod tests {
         Forecast { now: "10:00".into(), now_temp_c: None, utc_offset_secs: 7200, start_unix: T0, slots: vec![], sun: vec![] }
     }
 
-    /// The crossed-out Wi-Fi icon is the only red in the top-left corner.
-    fn no_wifi_icon(fb: &FrameBuffer) -> bool {
+    /// Red in the top-left corner from `x`: the counter is no wider than
+    /// "10/10", the crossed-out Wi-Fi icon after it.
+    fn red_in_counter_from(fb: &FrameBuffer, x: i32, w: u32) -> bool {
         let r = crate::layout::photo_counter_rect();
-        let (x0, y0) = (r.top_left.x as u32, r.top_left.y as u32);
-        (y0..y0 + r.size.height).any(|y| (x0..x0 + r.size.width).any(|x| fb.get(x, y) == Ink::Red))
+        let (x0, y0) = ((r.top_left.x + x) as u32, r.top_left.y as u32);
+        (y0..y0 + r.size.height).any(|y| (x0..x0 + w).any(|x| fb.get(x, y) == Ink::Red))
+    }
+
+    fn no_wifi_icon(fb: &FrameBuffer) -> bool {
+        let after = 2 + crate::layout::small_text_width("10/10");
+        red_in_counter_from(fb, after, crate::layout::photo_counter_rect().size.width - after as u32)
+    }
+
+    /// The counter's first digit is red.
+    fn red_counter(fb: &FrameBuffer) -> bool {
+        red_in_counter_from(fb, 2, crate::layout::small_text_width("1") as u32)
+    }
+
+    /// The red "!" on box `r`'s top edge.
+    fn badge(fb: &FrameBuffer, r: &Rectangle) -> bool {
+        let c = crate::layout::badge_center(r);
+        (c.y - 6..=c.y + 6).any(|y| (c.x - 6..=c.x + 6).any(|x| fb.get(x as u32, y as u32) == Ink::Red))
+    }
+
+    /// The badges on the screen: events, spending boxes of `n` people, weather (under the room's tab).
+    fn badges(fb: &FrameBuffer, n: usize) -> Vec<bool> {
+        let weather = crate::layout::weather_top_rect(None, Some((22.0, 60.0)));
+        let spend = (0..n).map(|i| crate::layout::spend_rect(i, n));
+        std::iter::once(events_rect()).chain(spend).chain([weather]).map(|r| badge(fb, &r)).collect()
     }
 
     /// 2026-11-25 10:00 Israel time.
@@ -1392,26 +1484,27 @@ mod tests {
         run(&mut dev, &mut st, &spend_cfg(), Wake::Button(Press::Update), at(T0));
         let info = dev.info.clone().unwrap();
         assert_eq!(info.accounts, dev.accounts);
-        assert!(!st.sync_failed);
-        let draw = |cfg: &Config| compose(cfg, FrameBuffer::new(Ink::Green), &info, T0, at(T0), (1, 3), false, None);
+        assert!(!st.failed.any());
+        let draw = |cfg: &Config| compose(cfg, FrameBuffer::new(Ink::Green), &info, T0, at(T0), (1, 3), Failed::default(), None);
         assert!(spend_box(&draw(&spend_cfg())));
         assert!(!spend_box(&draw(&cfg())), "no logins: no box");
         assert!(!spend_box(&draw(&Config { show_boxes: false, ..spend_cfg() })), "the boxes off: no box");
     }
 
     #[test]
-    fn a_person_whose_fetch_failed_keeps_the_last_spending_and_the_sync_fails() {
+    fn a_person_whose_fetch_failed_keeps_the_last_spending_with_a_badge_on_the_box() {
         let (mut dev, mut st) = stocked(3);
         dev.info.as_mut().unwrap().accounts = vec![person("A", Some(100)), person("B", Some(5))];
         dev.accounts = vec![person("A", None), person("B", Some(7)), person("C", None)];
         run(&mut dev, &mut st, &spend_cfg(), Wake::Button(Press::Update), at(T0));
-        assert!(st.sync_failed);
-        assert_eq!(dev.no_wifi, vec![true]);
+        assert_eq!(st.failed, Failed::spend(0), "C has no box");
+        assert_eq!(dev.no_wifi, vec![false]);
+        assert_eq!(badges(dev.last.as_ref().unwrap(), 2), [false, true, false, false]);
         assert_eq!(dev.info.unwrap().accounts, [person("A", Some(100)), person("B", Some(7)), person("C", None)]);
         // without logins nothing is missing
         let (mut dev, mut st) = stocked(3);
         run(&mut dev, &mut st, &cfg(), Wake::Button(Press::Update), at(T0));
-        assert!(!st.sync_failed);
+        assert!(!st.failed.any());
     }
 
     #[test]
@@ -1426,7 +1519,7 @@ mod tests {
         assert_eq!(stored, [Some(10), Some(1), Some(11), Some(12), Some(4)], "1 and 4 were not shown: kept");
         assert_eq!(dev.shown, vec![Some(4)], "the next photo not shown yet, not a new one");
         assert_eq!((st.stock_count, st.current, st.seen), (5, 4, stock::mark(0, 4)), "only the one on the panel is seen now");
-        assert!(!st.sync_failed);
+        assert!(!st.failed.any());
     }
 
     #[test]
@@ -1715,7 +1808,7 @@ mod tests {
     fn the_battery_warning_replaces_the_boxes() {
         let info = fresh_info(T0, None, Some((vec![], vec![])), None);
         let draw = |r: Readings, boxes: bool| {
-            compose(&Config { show_boxes: boxes, ..cfg() }, FrameBuffer::new(Ink::Green), &info, T0, r, (1, 3), false, None)
+            compose(&Config { show_boxes: boxes, ..cfg() }, FrameBuffer::new(Ink::Green), &info, T0, r, (1, 3), Failed::default(), None)
         };
         let w = crate::layout::low_battery_rect();
         let reds = |fb: &FrameBuffer| {
@@ -1755,7 +1848,8 @@ mod tests {
         run(&mut dev, &mut st, &cfg(), Wake::Timer, at(T0 + 9 * 3600));
         assert_eq!(dev.shown, vec![Some(1)], "the photo that was on the panel");
         assert_eq!(dev.no_wifi, vec![true]);
-        assert!(st.sync_failed);
+        assert_eq!(st.failed, Failed::WIFI);
+        assert_eq!(badges(dev.last.as_ref().unwrap(), 0), [false, false], "no Wi-Fi: no badges");
         assert_eq!((st.attempt, st.last_refresh), (1, Some(T0 + 9 * 3600)));
         assert!(dev.beeps.is_empty(), "the error beep comes when the panel's rest ends");
         assert_eq!(st.ready_beep, Some(false));
@@ -1767,7 +1861,19 @@ mod tests {
         let mut st = State::default();
         run(&mut dev, &mut st, &cfg(), Wake::PowerOn, at(T0));
         assert!(dev.shown.is_empty());
-        assert!(st.sync_failed);
+        assert_eq!(st.failed, Failed::WIFI);
+    }
+
+    #[test]
+    fn no_wifi_keeps_what_failed_before() {
+        let (mut dev, mut st) = stocked(3);
+        dev.weather_down = true;
+        run(&mut dev, &mut st, &cfg(), Wake::Button(Press::Update), at(T0));
+        dev.offline = true;
+        run(&mut dev, &mut st, &cfg(), Wake::Button(Press::Update), at(T0 + 600));
+        assert_eq!(st.failed, Failed::WIFI | Failed::WEATHER);
+        assert_eq!(dev.no_wifi, vec![false, true]);
+        assert_eq!(badges(dev.last.as_ref().unwrap(), 0), [false, true]);
     }
 
     #[test]
@@ -1779,7 +1885,7 @@ mod tests {
         dev.offline = false;
         run(&mut dev, &mut st, &cfg(), Wake::Button(Press::Update), at(T0 + 1200));
         assert_eq!(dev.no_wifi, vec![true, true, false]);
-        assert!(!st.sync_failed);
+        assert!(!st.failed.any());
     }
 
     #[test]
@@ -1787,20 +1893,26 @@ mod tests {
         let (mut dev, mut st) = stocked(3);
         run(&mut dev, &mut st, &cfg(), Wake::Button(Press::Update), at(T0));
         assert_eq!(dev.no_wifi, vec![false]);
-        assert!(!st.sync_failed);
+        assert!(!st.failed.any());
+        let fb = dev.last.as_ref().unwrap();
+        assert!(!red_counter(fb));
+        assert_eq!(badges(fb, 0), [false, false]);
     }
 
     #[test]
-    fn a_partly_failed_sync_shows_the_photo_with_the_icon() {
-        for (weather_down, missing) in [(true, vec![]), (false, vec!["calendar 2 of 2"])] {
+    fn a_partly_failed_sync_shows_the_photo_with_a_badge_on_the_box_that_failed() {
+        for (weather_down, missing, failed, shown) in
+            [(true, vec![], Failed::WEATHER, [false, true]), (false, vec!["a calendar"], Failed::CALENDAR, [true, false])]
+        {
             let (mut dev, mut st) = stocked(3);
             dev.next_batch = 10;
             dev.weather_down = weather_down;
             dev.missing = missing;
             run(&mut dev, &mut st, &cfg(), Wake::Button(Press::Update), at(T0));
             assert_eq!(dev.shown, vec![Some(1)]);
-            assert_eq!(dev.no_wifi, vec![true]);
-            assert!(st.sync_failed);
+            assert_eq!(dev.no_wifi, vec![false], "Wi-Fi worked");
+            assert_eq!(st.failed, failed);
+            assert_eq!(badges(dev.last.as_ref().unwrap(), 0), shown);
             assert_eq!(st.attempt, 0, "not a failed update: no retry");
         }
     }
@@ -1813,7 +1925,9 @@ mod tests {
         dev.photos_lost = 1;
         run(&mut dev, &mut st, &cfg(), Wake::Button(Press::Update), at(T0));
         assert_eq!(dev.shown, vec![Some(10)]);
-        assert_eq!(dev.no_wifi, vec![true]);
+        assert_eq!(dev.no_wifi, vec![false]);
+        assert_eq!(st.failed, Failed::PHOTOS);
+        assert!(red_counter(dev.last.as_ref().unwrap()));
         assert_eq!(marker(&dev.screens[&2]), Some(2), "the old photo stays in the slot that got none");
         assert_eq!((st.stock_count, st.seen), (3, stock::mark(stock::mark(0, 0), 2)), "and still counts as seen");
     }
@@ -1826,7 +1940,8 @@ mod tests {
         run(&mut dev, &mut st, &cfg(), Wake::Button(Press::Update), at(T0));
         assert_eq!(dev.online_calls, vec![1]);
         assert_eq!(dev.shown, vec![Some(1)]);
-        assert_eq!(dev.no_wifi, vec![true]);
+        assert_eq!(dev.no_wifi, vec![false]);
+        assert!(red_counter(dev.last.as_ref().unwrap()));
         assert_eq!((st.stock_count, st.current), (3, 1));
     }
 
@@ -1897,7 +2012,7 @@ mod tests {
                 UPDATED,
                 at(UPDATED),
                 (1, 3),
-                false,
+                Failed::default(),
                 notice,
             )
         };
@@ -1923,8 +2038,8 @@ mod tests {
         let info = fresh_info(T0, Some(forecast()), Some((vec![], vec![])), None);
         // solid boxes: their inside is white (a see-through one shows the photo)
         let solid = Config { opacity: 100, ..cfg() };
-        let with = compose(&solid, photo.clone(), &info, T0, at(T0), (1, 3), false, None);
-        let without = compose(&Config { show_boxes: false, ..solid }, photo.clone(), &info, T0, at(T0), (1, 3), false, None);
+        let with = compose(&solid, photo.clone(), &info, T0, at(T0), (1, 3), Failed::default(), None);
+        let without = compose(&Config { show_boxes: false, ..solid }, photo.clone(), &info, T0, at(T0), (1, 3), Failed::default(), None);
         let inside = |fb: &FrameBuffer, r: Rectangle| {
             let p = r.center();
             fb.get(p.x as u32, p.y as u32)
@@ -1955,7 +2070,7 @@ mod tests {
         let later = T0 + 6 * 3600 + 5 * 60;
         let draw = |fetched_at: i64| {
             let info = fresh_info(fetched_at, Some(f.clone()), Some((vec![], vec![])), None);
-            compose(&cfg(), FrameBuffer::new(Ink::Green), &info, later, at(later), (1, 3), false, None)
+            compose(&cfg(), FrameBuffer::new(Ink::Green), &info, later, at(later), (1, 3), Failed::default(), None)
         };
         // drawn at 16:05 from a sync at 10:00: the same as just synced at 16:05
         assert!(draw(T0).as_bytes() == draw(later).as_bytes(), "the hours and the time of 16:05, not 10:00");

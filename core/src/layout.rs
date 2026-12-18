@@ -579,6 +579,12 @@ pub fn weather_tab_rect(details: &[Detail]) -> Option<Rectangle> {
     Some(Rectangle::new(Point::new(x, b.top_left.y - h as i32 + TAB_OVERLAP), Size::new(w as u32, h)))
 }
 
+/// The top of the weather: its tab for these values (`draw_weather_tab`),
+/// else the box (where its error badge goes).
+pub fn weather_top_rect(slot: Option<&HourSlot>, room: Option<(f32, f32)>) -> Rectangle {
+    weather_tab_rect(&details(slot, room)).unwrap_or_else(weather_rect)
+}
+
 /// The room's temperature and humidity and the weather 4 h ahead (see
 /// `details`): icons and values in one white tab sitting on the weather box.
 pub fn draw_weather_tab(fb: &mut FrameBuffer, slot: Option<&HourSlot>, room: Option<(f32, f32)>) {
@@ -681,17 +687,41 @@ pub fn photo_counter_rect() -> Rectangle {
 pub type SunTimes = ((u8, u8), (u8, u8));
 
 /// Which stored photo is on the screen, e.g. "3/10" (a small label without a
-/// box: black, white outline, like the photo's date), and after it a
-/// crossed-out Wi-Fi icon when the last sync failed.
-pub fn draw_photo_counter(fb: &mut FrameBuffer, n: u8, total: u8, sync_failed: bool) {
+/// box: black, white outline, like the photo's date): red when new photos of
+/// the last sync failed to come; after it a crossed-out Wi-Fi icon when the
+/// last sync had no Wi-Fi.
+pub fn draw_photo_counter(fb: &mut FrameBuffer, n: u8, total: u8, no_wifi: bool, photos_failed: bool) {
     let r = photo_counter_rect();
     let mut t = fb.clipped(&r);
     let at = Point::new(r.top_left.x + 2, r.top_left.y + 2);
     let counter = format!("{n}/{total}");
-    Pen { halo: true }.text(&mut t, &SMALL_FONT, &counter, at, HorizontalAlignment::Left, Ink::Black);
-    if sync_failed {
+    let ink = if photos_failed { Ink::Red } else { Ink::Black };
+    Pen { halo: true }.text(&mut t, &SMALL_FONT, &counter, at, HorizontalAlignment::Left, ink);
+    if no_wifi {
         no_wifi_icon(&mut t, at + Point::new(text_width(&SMALL_FONT, &counter) + 8, -1), true);
     }
+}
+
+/// The error badge's diameter.
+const BADGE_D: u32 = 15;
+
+/// Where the error badge of box `r` goes: on its top edge near the right
+/// end, mostly above it (clear of the header's text).
+pub fn badge_center(r: &Rectangle) -> Point {
+    Point::new(r.top_left.x + r.size.width as i32 - 12, r.top_left.y - 5)
+}
+
+/// A red disc with a white "!", ringed in white to read on any photo, on
+/// box `r`'s top edge: what the box shows was fetched before, its part of
+/// the last sync failed.
+pub fn draw_error_badge(fb: &mut FrameBuffer, r: &Rectangle) {
+    let c = badge_center(r);
+    let white = PrimitiveStyle::with_fill(Ink::White);
+    let _ = Circle::with_center(c, BADGE_D + 2).into_styled(white).draw(fb);
+    let _ = Circle::with_center(c, BADGE_D).into_styled(PrimitiveStyle::with_fill(Ink::Red)).draw(fb);
+    // the stem and the dot of the "!"
+    let _ = Rectangle::new(c + Point::new(-1, -5), Size::new(3, 7)).into_styled(white).draw(fb);
+    let _ = Rectangle::new(c + Point::new(-1, 3), Size::new(3, 2)).into_styled(white).draw(fb);
 }
 
 /// Where the battery goes: the screen's top-right corner (the photo's date
@@ -850,7 +880,7 @@ fn battery_icon<D: DrawTarget<Color = Ink>>(t: &mut D, p: Point, pct: u8, days: 
     );
 }
 
-/// 16x13 Wi-Fi signal (black) struck through in red: the last sync failed.
+/// 16x13 Wi-Fi signal (black) struck through in red: the last sync had no Wi-Fi.
 fn no_wifi_icon<D: DrawTarget<Color = Ink>>(t: &mut D, p: Point, plate: bool) {
     if plate {
         let _ = Rectangle::new(p - Point::new(1, 1), Size::new(18, 15)).into_styled(PrimitiveStyle::with_fill(Ink::White)).draw(t);
@@ -1168,7 +1198,7 @@ mod tests {
     fn photo_counter_sits_in_the_top_left_corner() {
         let draw = |n, total| {
             let mut fb = FrameBuffer::new(Ink::Green);
-            draw_photo_counter(&mut fb, n, total, false);
+            draw_photo_counter(&mut fb, n, total, false, false);
             fb
         };
         let fb = draw(3, 10);
@@ -1179,12 +1209,37 @@ mod tests {
         assert!(drawn(Ink::Black) && drawn(Ink::White), "black text with a white outline");
         assert_ne!(fb.as_bytes(), draw(4, 10).as_bytes());
         untouched_outside(&draw(20, 20), &r);
-        // a failed sync: the crossed-out Wi-Fi after it, in red, inside the same corner
-        let mut failed = FrameBuffer::new(Ink::Green);
-        draw_photo_counter(&mut failed, 20, 20, true);
-        untouched_outside(&failed, &r);
-        assert!((0..HEIGHT).any(|y| (0..WIDTH).any(|x| failed.get(x, y) == Ink::Red)));
-        assert!(!(0..HEIGHT).any(|y| (0..WIDTH).any(|x| draw(20, 20).get(x, y) == Ink::Red)));
+        // no Wi-Fi: the crossed-out Wi-Fi after it, in red, inside the same corner
+        let red = |fb: &FrameBuffer, xs: std::ops::Range<u32>| (0..HEIGHT).any(|y| xs.clone().any(|x| fb.get(x, y) == Ink::Red));
+        let after = (r.top_left.x + 2 + text_width(&SMALL_FONT, "20/20")) as u32;
+        let mut no_wifi = FrameBuffer::new(Ink::Green);
+        draw_photo_counter(&mut no_wifi, 20, 20, true, false);
+        untouched_outside(&no_wifi, &r);
+        assert!(red(&no_wifi, after..WIDTH) && !red(&no_wifi, 0..after));
+        assert!(!red(&draw(20, 20), 0..WIDTH));
+        // photos that did not come: the counter itself red
+        let mut photos = FrameBuffer::new(Ink::Green);
+        draw_photo_counter(&mut photos, 20, 20, false, true);
+        untouched_outside(&photos, &r);
+        assert!(red(&photos, 0..after) && !red(&photos, after..WIDTH));
+    }
+
+    #[test]
+    fn error_badges_sit_on_the_top_edge_of_their_box_inside_the_screen() {
+        let boxes = [events_rect(), spend_rect(0, 2), spend_rect(1, 2), weather_rect(), weather_top_rect(None, Some((22.0, 60.0)))];
+        for r in boxes {
+            let mut fb = FrameBuffer::new(Ink::Green);
+            draw_error_badge(&mut fb, &r);
+            let c = badge_center(&r);
+            let half = (BADGE_D / 2 + 1) as i32;
+            let area = Rectangle::new(c - Point::new(half, half), Size::new(2 * half as u32 + 1, 2 * half as u32 + 1));
+            untouched_outside(&fb, &area);
+            assert!(area.top_left.x >= 0 && area.bottom_right().unwrap().x < WIDTH as i32, "{r:?}");
+            assert!((area.top_left.y..r.top_left.y).len() > 4 && area.bottom_right().unwrap().y > r.top_left.y, "on the edge: {r:?}");
+            assert!(c.x > r.top_left.x + r.size.width as i32 / 2, "at the right end: {r:?}");
+            assert_eq!(fb.get(c.x as u32, c.y as u32 - 3), Ink::White, "the \"!\"");
+            assert_eq!(fb.get(c.x as u32 - 4, c.y as u32), Ink::Red);
+        }
     }
 
     fn ahead(humidity_pct: Option<u8>, wind_kmh: Option<f32>) -> HourSlot {

@@ -11,7 +11,7 @@ use esp_idf_svc::hal::modem::Modem;
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use frogterm_core::album::{self, Photo};
-use frogterm_core::app::{self, Device, Led, Online, Readings, State, Via, Wake};
+use frogterm_core::app::{self, Device, Failed, Led, Online, Readings, State, Via, Wake};
 use frogterm_core::beep::Tone;
 use frogterm_core::buttons::{Gesture, Press};
 use frogterm_core::calendar::{self, DayEvent, IcsScanner};
@@ -75,7 +75,7 @@ impl Nvs {
             seen,
             last_refresh: nvs.get_i64("refreshed")?,
             current: nvs.get_u8("current")?.unwrap_or(0),
-            sync_failed: nvs.get_u8("sync_failed")? == Some(1),
+            failed: Failed(nvs.get_u8("sync_failed")?.unwrap_or(0)),
             ready_beep: match nvs.get_u8("ready_beep")? {
                 Some(1) => Some(true),
                 Some(2) => Some(false),
@@ -124,7 +124,7 @@ impl Nvs {
         let _ = nvs.set_u8("stock_n", s.stock_count);
         let _ = nvs.set_u32("seen", s.seen);
         let _ = nvs.set_u8("current", s.current);
-        let _ = nvs.set_u8("sync_failed", u8::from(s.sync_failed));
+        let _ = nvs.set_u8("sync_failed", s.failed.0);
         let _ = nvs.set_u8("ready_beep", s.ready_beep.map_or(0, |ok| if ok { 1 } else { 2 }));
         let _ = nvs.set_u8("pending_sync", u8::from(s.pending_sync));
         let _ = nvs.set_u8("stock_layout", if s.plain_stock { app::STOCK_LAYOUT } else { 0 });

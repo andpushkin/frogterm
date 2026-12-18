@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{ensure, Context, Result};
 use embedded_graphics::pixelcolor::RgbColor;
-use frogterm_core::app::{self, Device, Led, Online, Readings, State, Via, Wake};
+use frogterm_core::app::{self, Device, Failed, Led, Online, Readings, State, Via, Wake};
 use frogterm_core::beep::{self, Tone};
 use frogterm_core::buttons::{Gesture, Press};
 use frogterm_core::calendar::{self, DayEvent, IcsScanner};
@@ -812,7 +812,7 @@ fn state_to_text(s: &State) -> String {
         s.seen,
         s.last_refresh.map_or("-".into(), |t| t.to_string()),
         s.current,
-        u8::from(s.sync_failed),
+        s.failed.0,
         s.ready_beep.map_or("-", |ok| if ok { "ok" } else { "error" }),
         u8::from(s.pending_sync),
         if s.plain_stock { app::STOCK_LAYOUT } else { 0 },
@@ -844,7 +844,7 @@ fn state_from_text(text: &str) -> Option<State> {
             "seen" => s.seen = v.parse().ok()?,
             "refreshed" => s.last_refresh = if v == "-" { None } else { Some(v.parse().ok()?) },
             "current" => s.current = v.parse().ok()?,
-            "sync_failed" => s.sync_failed = v == "1",
+            "sync_failed" => s.failed = Failed(v.parse().ok()?),
             "ready_beep" => s.ready_beep = if v == "-" { None } else { Some(v == "ok") },
             "pending_sync" => s.pending_sync = v == "1",
             "stock_layout" => s.plain_stock = v.parse() == Ok(app::STOCK_LAYOUT),
@@ -910,7 +910,7 @@ mod tests {
             seen: 0b1011,
             last_refresh: Some(1_795_590_000),
             current: 3,
-            sync_failed: true,
+            failed: Failed::WIFI | Failed::spend(1),
             ready_beep: Some(false),
             pending_sync: true,
             plain_stock: true,
