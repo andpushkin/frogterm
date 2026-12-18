@@ -491,19 +491,46 @@ const DETAIL_GAP: i32 = 8;
 /// Between the room's temperature and its humidity.
 const ROOM_GAP: i32 = 6;
 
-/// A detail's icon width (0: none) and texts, each with its font and ink.
-fn detail_parts(d: &Detail) -> (i32, Vec<(String, &'static FontRenderer, Ink)>) {
+/// How a text is coloured: one ink, or orange, which the panel lacks: a
+/// red and yellow checker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Paint {
+    Ink(Ink),
+    Orange,
+}
+
+/// Draws every pixel red or yellow by its place, a checker (orange).
+struct Checker<'a, D>(&'a mut D);
+
+impl<D: DrawTarget<Color = Ink>> Dimensions for Checker<'_, D> {
+    fn bounding_box(&self) -> Rectangle {
+        self.0.bounding_box()
+    }
+}
+
+impl<D: DrawTarget<Color = Ink>> DrawTarget for Checker<'_, D> {
+    type Color = Ink;
+    type Error = D::Error;
+
+    fn draw_iter<I: IntoIterator<Item = Pixel<Ink>>>(&mut self, pixels: I) -> Result<(), D::Error> {
+        let ink = |p: Point| if (p.x + p.y) % 2 == 0 { Ink::Red } else { Ink::Yellow };
+        self.0.draw_iter(pixels.into_iter().map(|Pixel(p, _)| Pixel(p, ink(p))))
+    }
+}
+
+/// A detail's icon width (0: none) and texts, each with its font and paint.
+fn detail_parts(d: &Detail) -> (i32, Vec<(String, &'static FontRenderer, Paint)>) {
     match d {
-        Detail::Humidity(s) => (DROP_W, vec![(s.clone(), &SMALL_FONT, Ink::Black)]),
-        Detail::Wind(s) => (WIND_W, vec![(s.clone(), &SMALL_FONT, Ink::Black)]),
+        Detail::Humidity(s) => (DROP_W, vec![(s.clone(), &SMALL_FONT, Paint::Ink(Ink::Black))]),
+        Detail::Wind(s) => (WIND_W, vec![(s.clone(), &SMALL_FONT, Paint::Ink(Ink::Black))]),
         Detail::Room(c, rh) => {
-            // damp bold red (the panel has no purple), dry bold yellow
-            let (font, ink) = match crate::room_watch::band(*rh) {
-                1 => (&ROOM_BOLD_FONT, Ink::Red),
-                -1 => (&ROOM_BOLD_FONT, Ink::Yellow),
-                _ => (&ROOM_FONT, Ink::Black),
+            // damp bold red (the panel has no purple), dry bold orange
+            let (font, paint) = match crate::room_watch::band(*rh) {
+                1 => (&ROOM_BOLD_FONT, Paint::Ink(Ink::Red)),
+                -1 => (&ROOM_BOLD_FONT, Paint::Orange),
+                _ => (&ROOM_FONT, Paint::Ink(Ink::Black)),
             };
-            (0, vec![(format!("{c}°"), &ROOM_FONT, Ink::Black), (format!("{rh}%"), font, ink)])
+            (0, vec![(format!("{c}°"), &ROOM_FONT, Paint::Ink(Ink::Black)), (format!("{rh}%"), font, paint)])
         }
     }
 }
@@ -576,8 +603,12 @@ pub fn draw_weather_tab(fb: &mut FrameBuffer, slot: Option<&HourSlot>, room: Opt
             if icon_w > 0 {
                 x += icon_w + ICON_GAP;
             }
-            for (s, font, ink) in texts {
-                pen.text_on(&mut t, font, &s, Point::new(x, base), HorizontalAlignment::Left, ink);
+            for (s, font, paint) in texts {
+                let at = Point::new(x, base);
+                match paint {
+                    Paint::Ink(ink) => pen.text_on(&mut t, font, &s, at, HorizontalAlignment::Left, ink),
+                    Paint::Orange => pen.text_on(&mut Checker(&mut t), font, &s, at, HorizontalAlignment::Left, Ink::Red),
+                }
                 x += text_width(font, &s) + ROOM_GAP;
             }
             x += DETAIL_GAP - ROOM_GAP;
@@ -1256,7 +1287,7 @@ mod tests {
     }
 
     #[test]
-    fn room_humidity_is_bold_red_when_damp_bold_yellow_when_dry() {
+    fn room_humidity_is_bold_red_when_damp_bold_orange_when_dry() {
         // the tab's pixels: (any red, any yellow, black ones, red and yellow ones)
         let ink_of = |rh: f32| {
             let (fb, r) = room(22.0, rh, None);
@@ -1267,11 +1298,12 @@ mod tests {
         assert!(!normal.0 && !normal.1, "normal: black");
         assert!(!ink_of(80.0).0 && !ink_of(60.0).1, "the limits are normal");
         assert!(ink_of(81.0).0 && !ink_of(81.0).1, "damp: red");
-        assert!(ink_of(59.0).1 && !ink_of(59.0).0, "dry: yellow");
+        assert!(ink_of(59.0).0 && ink_of(59.0).1, "dry: orange (red and yellow)");
         // the black of the plain humidity: the normal tab's less the
         // coloured one's (where only the temperature and outline are black)
         let plain = ink_of(80.0).2 - ink_of(81.0).2;
         assert!(ink_of(81.0).3 > plain, "bold: thicker than {plain} px");
+        assert!(ink_of(59.0).3 > plain, "dry bold too: thicker than {plain} px");
     }
 
     #[test]

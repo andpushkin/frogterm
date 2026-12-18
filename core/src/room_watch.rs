@@ -17,7 +17,7 @@ pub struct Room {
 }
 
 /// Normal room humidity (owner): above it the screen shows the value bold
-/// red (damp), below it bold yellow (dry).
+/// red (damp), below it bold orange (dry).
 pub const NORMAL_RH_PCT: RangeInclusive<u8> = 60..=80;
 
 /// The temperature differs by more than this (1.1 °C, owner): redrawn.
